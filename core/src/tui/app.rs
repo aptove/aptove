@@ -503,6 +503,18 @@ impl App {
                     }
                 }
             }
+            AppEvent::BindingSecretReceived(secret) => {
+                let target = match self.config.push_selection {
+                    Some(crate::common_config::PushSelection::Custom) => self.config.custom_push_relay.as_mut(),
+                    _ => self.config.aptove_push_relay.as_mut(),
+                };
+                if let Some(pr) = target {
+                    pr.binding_secret = Some(secret);
+                    if let Err(e) = self.config.save() {
+                        tracing::error!("Failed to save binding_secret to config: {}", e);
+                    }
+                }
+            }
             AppEvent::RetryBridge => {
                 if self.bridge_shutdown.is_none() && self.auto_retry && self.wizard.is_none() && !self.quit {
                     self.start_bridge();
@@ -1521,13 +1533,17 @@ impl App {
         let agent_id = Some(self.config.agent_id.clone()).filter(|s| !s.is_empty());
         let device_id = crate::device_id::get_device_id();
         let event_tx = self.event_tx.clone();
+        let event_tx_bs = self.event_tx.clone();
         tokio::spawn(async move {
             use crate::push::PushRelayClient;
             let client = PushRelayClient::new(push_cfg.url.clone())
                 .with_jwt_credentials(push_cfg.token_url.clone(), push_cfg.client_id.clone(), push_cfg.client_secret.clone())
                 .with_agent_id(agent_id)
                 .with_binding_secret(push_cfg.binding_secret.clone())
-                .with_device_id(device_id);
+                .with_device_id(device_id)
+                .with_binding_secret_callback(move |secret| {
+                    let _ = event_tx_bs.try_send(AppEvent::BindingSecretReceived(secret));
+                });
             let result = client.notify("test").await.map_err(|e| e.to_string());
             // Yield briefly so all trace-level logs emitted during the push operation
             // have time to reach the event channel before the result message is enqueued.

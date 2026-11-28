@@ -44,6 +44,8 @@ pub enum AppEvent {
     PluginSetupResult { transport_name: String, result: Result<TransportConfig, String> },
     /// Result of an async test-push triggered from the running screen.
     TestPushResult(Result<bool, String>),
+    /// Token service returned a binding_secret on first use — persist it.
+    BindingSecretReceived(String),
     /// Fired after a delay to trigger an automatic transport retry.
     RetryBridge,
     /// Background version check completed. Some("1.4.1") = update available.
