@@ -743,12 +743,15 @@ impl App {
                         return;
                     }
 
+                    let binding_secret = self.config.custom_push_relay.as_ref()
+                        .filter(|p| p.client_id == client_id)
+                        .and_then(|p| p.binding_secret.clone());
                     self.config.custom_push_relay = Some(PushRelayConfig {
                         url: push_url,
                         token_url,
                         client_id,
                         client_secret,
-                        binding_secret: None,
+                        binding_secret,
                     });
                     self.config.push_selection = Some(PushSelection::Custom);
                     let _ = self.config.save();
@@ -807,12 +810,15 @@ impl App {
                         }
                         return;
                     }
+                    let binding_secret = self.config.aptove_push_relay.as_ref()
+                        .filter(|p| p.client_id == client_id)
+                        .and_then(|p| p.binding_secret.clone());
                     self.config.aptove_push_relay = Some(PushRelayConfig {
                         url: "https://push.aptove.com".to_string(),
                         token_url: "https://token.aptove.com".to_string(),
                         client_id,
                         client_secret,
-                        binding_secret: None,
+                        binding_secret,
                     });
                     self.config.push_selection = Some(PushSelection::Aptove);
                     let _ = self.config.save();
@@ -841,12 +847,15 @@ impl App {
                         }
                         return;
                     }
+                    let binding_secret = self.config.custom_push_relay.as_ref()
+                        .filter(|p| p.client_id == client_id)
+                        .and_then(|p| p.binding_secret.clone());
                     self.config.custom_push_relay = Some(PushRelayConfig {
                         url: push_url,
                         token_url,
                         client_id,
                         client_secret,
-                        binding_secret: None,
+                        binding_secret,
                     });
                     self.config.push_selection = Some(PushSelection::Custom);
                     let _ = self.config.save();
@@ -1741,12 +1750,15 @@ impl App {
                                 },
                             });
                         } else {
+                            let binding_secret = self.config.aptove_push_relay.as_ref()
+                                .filter(|p| p.client_id == client_id)
+                                .and_then(|p| p.binding_secret.clone());
                             self.config.aptove_push_relay = Some(PushRelayConfig {
                                 url: "https://push.aptove.com".to_string(),
                                 token_url: "https://token.aptove.com".to_string(),
                                 client_id,
                                 client_secret,
-                                binding_secret: None,
+                                binding_secret,
                             });
                             self.config.push_selection = Some(PushSelection::Aptove);
                             let _ = self.config.save();
@@ -1806,12 +1818,15 @@ impl App {
                                 },
                             });
                         } else {
+                            let binding_secret = self.config.custom_push_relay.as_ref()
+                                .filter(|p| p.client_id == client_id)
+                                .and_then(|p| p.binding_secret.clone());
                             self.config.custom_push_relay = Some(PushRelayConfig {
                                 url: push_url,
                                 token_url,
                                 client_id,
                                 client_secret,
-                                binding_secret: None,
+                                binding_secret,
                             });
                             self.config.push_selection = Some(PushSelection::Custom);
                             let _ = self.config.save();
