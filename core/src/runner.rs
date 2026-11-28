@@ -196,6 +196,7 @@ pub async fn run_bridge(
             // Callback to persist binding_secret to config on first use
             let config_dir_for_cb = config_dir.to_path_buf();
             let push_selection_for_cb = config.push_selection.clone();
+            let event_tx_for_cb = event_tx.clone();
             let binding_cb = move |secret: String| {
                 if let Ok(mut cfg) = crate::common_config::CommonConfig::load_from_dir(&config_dir_for_cb) {
                     // Update the correct push relay config based on selection
@@ -204,11 +205,16 @@ pub async fn run_bridge(
                         _ => cfg.aptove_push_relay.as_mut(),
                     };
                     if let Some(pr) = target {
-                        pr.binding_secret = Some(secret);
+                        pr.binding_secret = Some(secret.clone());
                         if let Err(e) = cfg.save_to_dir(&config_dir_for_cb) {
                             tracing::error!("Failed to save binding_secret to config: {}", e);
                         } else {
                             tracing::info!("Binding secret saved to config");
+                            // Keep in-memory app config in sync so reconfiguring push
+                            // via the popup preserves the binding_secret.
+                            let _ = event_tx_for_cb.try_send(
+                                crate::tui::events::AppEvent::BindingSecretReceived(secret),
+                            );
                         }
                     }
                 }
