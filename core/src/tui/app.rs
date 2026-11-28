@@ -755,6 +755,7 @@ impl App {
                     });
                     self.config.push_selection = Some(PushSelection::Custom);
                     let _ = self.config.save();
+                    self.fire_test_push();
                     self.advance_past_push();
                 }
             }
@@ -822,6 +823,7 @@ impl App {
                     });
                     self.config.push_selection = Some(PushSelection::Aptove);
                     let _ = self.config.save();
+                    self.fire_test_push();
                     if let Some(ref mut w) = self.wizard { w.came_through_push_menu = true; }
                     self.advance_to_keepalive();
                 }
@@ -859,6 +861,7 @@ impl App {
                     });
                     self.config.push_selection = Some(PushSelection::Custom);
                     let _ = self.config.save();
+                    self.fire_test_push();
                     if let Some(ref mut w) = self.wizard { w.came_through_push_menu = true; }
                     self.advance_to_keepalive();
                 }
