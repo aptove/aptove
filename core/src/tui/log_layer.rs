@@ -6,7 +6,7 @@ use tracing_subscriber::Layer;
 
 use crate::tui::events::{AppEvent, LogRecord};
 
-/// Log level as a u8: ERROR=1  WARN=2  INFO=3  DEBUG=4  TRACE=5.
+/// Log level as a u8: ERROR=1  WARN=2  INFO=3  DEBUG=4.
 pub fn level_to_u8(level: Level) -> u8 {
     match level {
         Level::ERROR => 1,
@@ -25,7 +25,6 @@ pub fn level_name_to_u8(name: &str) -> u8 {
         "WARN"  => 2,
         "INFO"  => 3,
         "DEBUG" => 4,
-        "TRACE" => 5,
         _       => 2,
     }
 }
@@ -47,8 +46,14 @@ impl TuiLogLayer {
 impl<S: Subscriber> Layer<S> for TuiLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let level = *event.metadata().level();
-        // Skip events that are more verbose than the current minimum.
-        if level_to_u8(level) > self.min_level.load(Ordering::Relaxed) {
+
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+
+        // VERBOSE messages (AI content) bypass the level filter so they always
+        // appear in the TUI log panel regardless of the configured log level.
+        let is_verbose = visitor.message.starts_with("[VERBOSE]");
+        if !is_verbose && level_to_u8(level) > self.min_level.load(Ordering::Relaxed) {
             return;
         }
 
@@ -59,9 +64,6 @@ impl<S: Subscriber> Layer<S> for TuiLogLayer {
             Level::DEBUG => "DEBUG",
             Level::TRACE => "TRACE",
         };
-
-        let mut visitor = MessageVisitor::default();
-        event.record(&mut visitor);
 
         let now = chrono::Local::now();
         let record = LogRecord {

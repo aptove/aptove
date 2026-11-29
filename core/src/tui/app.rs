@@ -22,7 +22,7 @@ use crate::transport;
 use crate::tui::{
     events::{AppEvent, BridgeEvent},
     screens::{
-        popup::{copy_field_at, render_popup, url_at, PopupKind, LOG_LEVELS, PushPopupStep},
+        popup::{copy_field_at, render_popup, url_at, PopupKind, PushPopupStep},
         running::{render_running, RunningState},
         wizard::{
             compute_transport_statuses, render_wizard, wizard_backspace,
@@ -47,7 +47,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/agent",       "Change the AI agent"),
     ("/push",        "Configure push notifications"),
     ("/keep-alive",  "Toggle to prevent the computer to sleep"),
-    ("/log-level",   "Change log verbosity (default: WARN)"),
+    ("/debug",       "Toggle DEBUG mode (shows debug logs + logs AI messages for troubleshooting)"),
     ("/rotate-token","Rotate auth token (disconnects all paired devices)"),
     ("/quit",        "Exit Aptove"),
 ];
@@ -378,6 +378,7 @@ impl App {
                             transport_up: self.transport_up,
                             push_status: self.push_status.clone(),
                             keep_alive: self.keepalive.is_some(),
+                            debug_mode: self.config.debug_mode,
                             cwd: self.cwd.clone(),
                             copy_hint: if self.copy_hint_ticks > 0 { Some(self.copy_hint_msg.as_str()) } else { None },
                             update_available: self.update_available.as_deref(),
@@ -1508,10 +1509,8 @@ impl App {
             "/keep-alive" => {
                 self.toggle_keep_alive();
             }
-            "/log-level" => {
-                let current_u8 = self.log_level_arc.load(Ordering::Relaxed);
-                let selected = LOG_LEVELS.iter().position(|&(_, v)| v == current_u8).unwrap_or(1);
-                self.popup = Some(PopupKind::LogLevel { selected });
+            "/debug" => {
+                self.toggle_debug_mode();
             }
             "/agent" => {
                 // Open Configure Agent with the current command pre-filled.
@@ -1568,27 +1567,9 @@ impl App {
 
     async fn handle_popup_key(&mut self, key: crossterm::event::KeyEvent) {
         match self.popup.clone() {
-            Some(PopupKind::LogLevel { selected }) => {
-                match key.code {
-                    KeyCode::Up => {
-                        self.popup = Some(PopupKind::LogLevel { selected: selected.saturating_sub(1) });
-                    }
-                    KeyCode::Down => {
-                        self.popup = Some(PopupKind::LogLevel { selected: (selected + 1).min(LOG_LEVELS.len() - 1) });
-                    }
-                    KeyCode::Enter => {
-                        let (name, level_u8) = LOG_LEVELS[selected];
-                        self.log_level_arc.store(level_u8, Ordering::Relaxed);
-                        self.config.log_level = name.to_string();
-                        let _ = self.config.save();
-                        self.log_push(format!("Log level set to {}", name));
-                        self.close_popup();
-                    }
-                    KeyCode::Esc => {
-                        self.close_popup();
-                    }
-                    _ => {}
-                }
+            Some(PopupKind::DebugInfo) => {
+                // Any key dismisses the info popup.
+                self.close_popup();
             }
             Some(PopupKind::PushConfig { step }) => {
             self.handle_push_popup_key(key, step).await;
@@ -1874,6 +1855,19 @@ impl App {
             self.log_push("Keep-alive disabled — system may sleep normally.".to_string());
         }
         let _ = self.config.save();
+    }
+
+    fn toggle_debug_mode(&mut self) {
+        self.config.debug_mode = !self.config.debug_mode;
+        let level: u8 = if self.config.debug_mode { 4 } else { 3 };
+        self.log_level_arc.store(level, Ordering::Relaxed);
+        crate::file_log_layer::set_log_ai_message_content(self.config.debug_mode);
+        let _ = self.config.save();
+        if self.config.debug_mode {
+            self.popup = Some(PopupKind::DebugInfo);
+        } else {
+            self.log_push("DEBUG mode OFF — debug logs hidden, AI content no longer logged.".to_string());
+        }
     }
 
     fn handle_bridge_event(&mut self, event: BridgeEvent) {

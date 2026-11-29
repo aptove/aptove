@@ -141,10 +141,6 @@ pub struct CommonConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_alive_prompted: bool,
 
-    /// Minimum log level shown in the TUI (ERROR / WARN / INFO / DEBUG / TRACE).
-    #[serde(default = "log_level_default")]
-    pub log_level: String,
-
     /// Maximum size of each log file in MB before rotation (default: 10).
     #[serde(default = "log_file_max_mb_default")]
     pub log_file_max_mb: u64,
@@ -175,14 +171,11 @@ pub struct CommonConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
 
-    /// Include raw message content (prompts, agent replies) in log files.
-    ///
-    /// **Default: `false`.** When `false`, log lines record only byte counts
-    /// and method names — conversation text never reaches the disk.  Set to
-    /// `true` only for short-lived debugging sessions; anyone with read access
-    /// to the log directory can then see conversation content.
-    #[serde(default = "log_message_content_default", skip_serializing_if = "is_false")]
-    pub log_message_content: bool,
+    /// Enable DEBUG mode: shows DEBUG-level logs in the TUI and writes AI message
+    /// content (prompts and replies) to the log file for troubleshooting.
+    /// Toggle at runtime with the `/debug` command. Default: `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub debug_mode: bool,
 
     /// Use a generic `"Aptove"` title in push notifications instead of `agent_name`
     /// (default: `false`).
@@ -197,12 +190,10 @@ pub struct CommonConfig {
 }
 
 fn keep_alive_default() -> bool { false }
-fn log_level_default() -> String { "WARN".to_string() }
 fn log_file_max_mb_default() -> u64 { 10 }
 fn log_file_count_default() -> usize { 5 }
 fn memory_max_kb_default() -> u64 { 1024 }
 fn ws_max_message_mb_default() -> u64 { 50 }
-fn log_message_content_default() -> bool { false }
 fn push_generic_title_default() -> bool { false }
 fn is_false(v: &bool) -> bool { !v }
 
@@ -247,14 +238,13 @@ impl Default for CommonConfig {
             advertise_addr: None,
             keep_alive: false,
             keep_alive_prompted: false,
-            log_level: "WARN".to_string(),
             log_file_max_mb: 10,
             log_file_count: 5,
             memory_max_kb: 1024,
             ws_max_message_mb: 50,
             last_transport: None,
             agent_name: None,
-            log_message_content: false,
+            debug_mode: false,
             push_generic_title: false,
         }
     }
@@ -485,14 +475,13 @@ mod tests {
         let cfg = CommonConfig::default();
         assert!(cfg.transports.is_empty(), "Default config must have no transports");
         assert!(cfg.agent_command.is_none());
-        assert_eq!(cfg.log_level, "WARN");
         assert_eq!(cfg.log_file_max_mb, 10);
         assert_eq!(cfg.log_file_count, 5);
         assert!(!cfg.keep_alive);
         assert!(!cfg.keep_alive_prompted);
         assert!(cfg.agent_id.is_empty());
         assert!(cfg.auth_token.is_empty());
-        assert!(!cfg.log_message_content, "log_message_content must default to false");
+        assert!(!cfg.debug_mode, "debug_mode must default to false");
     }
 
     #[test]

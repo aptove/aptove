@@ -30,6 +30,7 @@ pub fn render_status_bar(
     transports: &[TransportState],
     push_status: &PushStatus,
     keep_alive: bool,
+    debug_mode: bool,
     cwd: &str,
     update_available: Option<&str>,
 ) {
@@ -64,6 +65,12 @@ pub fn render_status_bar(
     spans.push(Span::styled("  [keep alive ", base));
     spans.push(Span::styled("●", Style::default().bg(Color::DarkGray).fg(ka_color)));
     spans.push(Span::styled("]", base));
+
+    if debug_mode {
+        spans.push(Span::styled("  [debug ", base));
+        spans.push(Span::styled("●", Style::default().bg(Color::DarkGray).fg(Color::Yellow)));
+        spans.push(Span::styled("]", base));
+    }
 
     // Build right-side spans: optional update indicator + cwd label.
     let mut right_spans: Vec<Span> = Vec::new();

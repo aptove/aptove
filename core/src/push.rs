@@ -233,7 +233,7 @@ impl PushRelayClient {
 
         // If the server returned a binding_secret (first use), persist it via callback
         if let Some(ref bs) = token_resp.binding_secret {
-            info!("Received binding_secret from token service (first use)");
+            debug!("Received binding_secret from token service (first use)");
             if let Some(ref cb) = self.binding_secret_callback {
                 cb(bs.clone());
             }
@@ -389,7 +389,7 @@ impl PushRelayClient {
             data,
         };
 
-        info!("🔔 Sending push notification via relay for agent '{}'", agent_name);
+        debug!("🔔 Sending push notification via relay for agent '{}'", agent_name);
 
         let builder = self.http_client.post(&url).json(&body);
         let builder = match self.authorized_request(builder).await {
@@ -412,7 +412,7 @@ impl PushRelayClient {
             .context("Failed to parse push relay response")?;
 
         if response.ok {
-            info!("✅ Push notification sent via relay");
+            debug!("✅ Push notification sent via relay");
             Ok(true)
         } else {
             let err_msg = response

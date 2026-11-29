@@ -314,21 +314,21 @@ impl StdioBridge {
         info!("✅ WebSocket server listening on {} ({}://{})", addr, protocol, addr);
         
         if self.tls_config.is_some() {
-            info!("🔒 TLS enabled");
+            debug!("🔒 TLS enabled");
         } else if self.external_tls {
-            info!("🔒 TLS handled by external proxy (Tailscale / Cloudflare)");
+            debug!("🔒 TLS handled by external proxy (Tailscale / Cloudflare)");
         } else {
             warn!("⚠️  TLS disabled - connections are not encrypted!");
         }
-        
+
         if self.auth_token.is_some() {
-            info!("🔐 Authentication required for connections");
+            debug!("🔐 Authentication required for connections");
         } else {
             warn!("⚠️  Authentication disabled - connections are not secured!");
         }
-        
+
         if self.pairing_manager.is_some() {
-            info!("🔗 Pairing endpoint available at /pair/<transport>");
+            debug!("🔗 Pairing endpoint available at /pair/<transport>");
         }
         
         info!("🤖 Ready to accept mobile connections...");
@@ -1034,10 +1034,10 @@ where
     };
     
     if auth_token.is_some() {
-        info!("🔓 Auth token validated");
+        debug!("🔓 Auth token validated");
     }
 
-    info!("✅ WebSocket connection established");
+    debug!("✅ WebSocket connection established");
 
     // Get the token value for pool routing
     let client_token = extracted_token.lock().await.clone();
@@ -1145,7 +1145,7 @@ where
         // We also select on kill_notify: when the user updates the agent command,
         // kill_all_agents() fires the notify and we close this connection so iOS
         // retries immediately instead of waiting out the 5-minute spawn-error backoff.
-        info!("🏓 bridge/ping health check — holding connection open (no agent spawned)");
+        debug!("🏓 bridge/ping health check — holding connection open (no agent spawned)");
         let pong = serde_json::json!({"jsonrpc":"2.0","method":"bridge/pong","params":{}});
         let _ = ws_sender.send(Message::Text(pong.to_string().into())).await;
         let kill_notify = pool.read().await.kill_notify.clone();
@@ -1160,7 +1160,7 @@ where
                 }
                 _ = kill_notify.notified() => {
                     // Agent command changed — close so the mobile client retries immediately.
-                    info!("🏓 bridge/ping: agent command changed — closing health monitor connection");
+                    debug!("🏓 bridge/ping: agent command changed — closing health monitor connection");
                     let _ = ws_sender.send(Message::Close(None)).await;
                     break;
                 }
@@ -1208,9 +1208,9 @@ where
     };
     
     if was_reused {
-        info!("♻️  Reconnected to existing agent session");
+        debug!("♻️  Reconnected to existing agent session");
     } else {
-        info!("🆕 Started new agent session");
+        debug!("🆕 Started new agent session");
     }
     
     // Memory injection: start as false (inject on first session/prompt).
@@ -1222,14 +1222,14 @@ where
     // This prevents the agent from being re-initialized and losing its state.
     if was_reused {
         if let Some(ref cached) = cached_init {
-            info!("🔄 Intercepting initialize for session resumption");
+            debug!("🔄 Intercepting initialize for session resumption");
             // Use the pre-read first message (captured before pool.get_or_spawn)
             // rather than reading a new one from the WebSocket.
             let init_handled = handle_initialize_intercept(
                 &mut ws_receiver, &mut ws_sender, cached, pending_first_msg.take()
             ).await;
             if init_handled {
-                info!("✅ Initialize intercepted, session state preserved");
+                debug!("✅ Initialize intercepted, session state preserved");
             } else {
                 warn!("⚠️  First message was not initialize, proceeding normally");
             }
@@ -1239,12 +1239,12 @@ where
 
         // Also intercept session requests (session/new or session/load) to reuse the same session ID
         if let Some(ref cached) = cached_session {
-            info!("🔄 Intercepting session request for session resumption");
+            debug!("🔄 Intercepting session request for session resumption");
             let (session_handled, reuse_was_new_session) = handle_create_session_intercept(
                 &mut ws_receiver, &mut ws_sender, cached, &slash_commands
             ).await;
             if session_handled {
-                info!("✅ Session request intercepted, reusing existing session (was_new={})", reuse_was_new_session);
+                debug!("✅ Session request intercepted, reusing existing session (was_new={})", reuse_was_new_session);
             } else {
                 warn!("⚠️  Next message was not a session request, proceeding normally");
             }
@@ -1388,8 +1388,8 @@ where
                     if msg.is_text() || msg.is_binary() {
                         let data = msg.into_data();
                         let mut text = String::from_utf8_lossy(&data).to_string();
-                        debug!("📥 Received from Mobile ({} bytes){}", text.len(),
-                            crate::file_log_layer::content_suffix(&text, 200));
+                        debug!("📥 Received from Mobile ({} bytes)", text.len());
+                        crate::file_log_layer::log_content_if_enabled(&text);
 
                         // Intercept bridge/registerPushToken and bridge/unregisterPushToken.
                         // These are bridge-protocol messages; never forward them to the agent.
@@ -1777,7 +1777,7 @@ where
                                             .and_then(|s| s.as_str())
                                             .or_else(|| v.pointer("/params/sessionId/value").and_then(|s| s.as_str()))
                                             .unwrap_or("unknown");
-                                        info!("🔄 Returning synthetic error for session/load on fresh agent (id={}, session={})", req_id, session_id);
+                                        debug!("🔄 Returning synthetic error for session/load on fresh agent (id={}, session={})", req_id, session_id);
                                         let error_response = serde_json::json!({
                                             "jsonrpc": "2.0",
                                             "id": req_id,
@@ -1794,7 +1794,7 @@ where
                                 // Track session/new request IDs
                                 if method == Some("session/new") {
                                     if let Some(id) = v.get("id") {
-                                        info!("📋 Tracking session/new request id={}", id);
+                                        debug!("📋 Tracking session/new request id={}", id);
                                         if let Ok(mut guard) = pending_session_req_id_writer.lock() {
                                             *guard = Some(id.clone());
                                         }
@@ -1824,7 +1824,7 @@ where
                                                 if let Some(prompt_arr) = v.pointer_mut("/params/prompt") {
                                                     if let Some(arr) = prompt_arr.as_array_mut() {
                                                         arr.insert(0, memory_block);
-                                                        info!("🧠 Injected memory context into session/prompt ({} bytes)", trimmed.len());
+                                                        debug!("🧠 Injected memory context into session/prompt ({} bytes)", trimmed.len());
                                                     }
                                                 }
                                                 text = serde_json::to_string(&v).unwrap_or(text);
@@ -1875,7 +1875,7 @@ where
                         pong_received_for_receiver.store(true, Ordering::Relaxed);
                         debug!("📶 Pong received from client");
                     } else if msg.is_close() {
-                        info!("📱 Client closed connection");
+                        debug!("📱 Client closed connection");
                         break;
                     }
                 }
@@ -1918,7 +1918,7 @@ where
                     // On first connection, capture the initialize response
                     if needs_init_capture && !init_captured {
                         if is_initialize_response(&line) {
-                            info!("📋 Captured initialize response for future reconnections");
+                            debug!("📋 Captured initialize response for future reconnections");
                             let mut pool = pool_for_capture.write().await;
                             pool.cache_init_response(&token_for_capture, line.clone());
                             init_captured = true;
@@ -1941,7 +1941,7 @@ where
                                         .map(|guard| guard.as_ref() == Some(resp_id))
                                         .unwrap_or(false);
                                     if matches {
-                                        info!("📋 Session response matched by request ID (id={})", resp_id);
+                                        debug!("📋 Session response matched by request ID (id={})", resp_id);
                                     }
                                     matches
                                 } else {
@@ -1954,7 +1954,7 @@ where
                             false
                         };
                         if is_session_resp {
-                            info!("📋 Captured createSession response for future reconnections");
+                            debug!("📋 Captured createSession response for future reconnections");
                             let mut pool = pool_for_capture.write().await;
                             pool.cache_session_response(&token_for_capture, line.clone());
                             session_captured = true;
@@ -2051,7 +2051,7 @@ where
                                             }
                                         }
                                         match tokio::fs::write(path, content.as_bytes()).await {
-                                            Ok(_) => info!(
+                                            Ok(_) => debug!(
                                                 "🧠 MEMORY.md rewritten with merged content \
                                                  ({} bytes, backup at MEMORY.md.bak)",
                                                 content.len()
@@ -2079,8 +2079,8 @@ where
                         && !line.contains("\"error\"");
 
                     debug!("ws_sender.send() attempting ({} bytes)", line.len());
-                    debug!("📤 Sending to Mobile ({} bytes){}", line.len(),
-                        crate::file_log_layer::content_suffix(&line, 200));
+                    debug!("📤 Sending to Mobile ({} bytes)", line.len());
+                    crate::file_log_layer::log_content_if_enabled(&line);
 
                     if let Err(e) = ws_sender.send(Message::Text(line.clone().into())).await {
                         warn!("ws_sender.send() FAILED — client disconnected: {}", e);
@@ -2120,7 +2120,7 @@ where
                             let notification = build_available_commands_notification(
                                 &session_id, &slash_commands,
                             );
-                            info!("📋 Injecting available_commands_update for session {}", session_id);
+                            debug!("📋 Injecting available_commands_update for session {}", session_id);
                             let _ = ws_sender.send(Message::Text(notification.into())).await;
                         }
                     }
@@ -2130,7 +2130,7 @@ where
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    info!("Agent process exited — closing client WebSocket so it reconnects to the new agent");
+                    debug!("Agent process exited — closing client WebSocket so it reconnects to the new agent");
                     let _ = ws_sender.send(Message::Close(None)).await;
                     break;
                 }
@@ -2172,7 +2172,7 @@ where
         }
     }
     
-    info!("💤 Client disconnected, agent stays alive in pool");
+    debug!("💤 Client disconnected, agent stays alive in pool");
     
     // Abort forwarding tasks - agent process stays alive
     ws_to_agent.abort();
@@ -2360,7 +2360,7 @@ where
 
         // If it's a notification (has method but no id), skip it
         if method.is_some() && request.get("id").is_none() {
-            info!("📨 Skipping notification during session intercept: {:?}", method);
+            debug!("📨 Skipping notification during session intercept: {:?}", method);
             skipped += 1;
             if skipped >= max_skip {
                 warn!("⚠️  Too many notifications before session request, giving up");
@@ -2374,7 +2374,7 @@ where
         // (e.g., agent's initialize response format wasn't recognized on first connection).
         if method == Some("initialize") {
             if let Some(req_id) = request.get("id") {
-                info!("📨 Handling uncached initialize during session intercept (id={})", req_id);
+                debug!("📨 Handling uncached initialize during session intercept (id={})", req_id);
                 let init_response = serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2416,7 +2416,7 @@ where
         None => return (false, false),
     };
 
-    info!("🔄 Intercepting {} request (id={})", method_str, request_id);
+    debug!("🔄 Intercepting {} request (id={})", method_str, request_id);
 
     // Parse the cached response and replace its "id" with the new request's "id"
     let mut cached: serde_json::Value = match serde_json::from_str(cached_response) {
@@ -2443,7 +2443,7 @@ where
     if !slash_commands.is_empty() {
         if let Some(session_id) = extract_session_id_from_response(cached_response) {
             let notification = build_available_commands_notification(&session_id, slash_commands);
-            info!("📋 Injecting available_commands_update for cached session {}", session_id);
+            debug!("📋 Injecting available_commands_update for cached session {}", session_id);
             let _ = ws_sender.send(Message::Text(notification.into())).await;
         }
     }
@@ -2494,7 +2494,7 @@ where
         None => return false,
     };
     
-    info!("🔄 Intercepting initialize request (id={})", request_id);
+    debug!("🔄 Intercepting initialize request (id={})", request_id);
     
     // Parse the cached response and replace its "id" with the new request's "id"
     let mut cached: serde_json::Value = match serde_json::from_str(cached_response) {
@@ -2573,7 +2573,7 @@ where
                     }
                 }
                 Ok(msg) if msg.is_close() => {
-                    info!("📱 Client closed connection");
+                    debug!("📱 Client closed connection");
                     break;
                 }
                 Err(e) => { error!("WebSocket receive error: {}", e); break; }
@@ -2707,7 +2707,7 @@ where
                         
                         debug!("✅ Forwarded to agent");
                     } else if msg.is_close() {
-                        info!("📱 Client closed connection");
+                        debug!("📱 Client closed connection");
                         break;
                     }
                 }
@@ -2726,10 +2726,10 @@ where
     let stdout_reader = BufReader::new(stdout);
     let agent_to_ws = tokio::spawn(async move {
         let mut lines = stdout_reader.lines();
-        info!("📖 Agent stdout reader task started");
+        debug!("📖 Agent stdout reader task started");
 
         while let Ok(Some(line)) = lines.next_line().await {
-            info!("📤 Agent -> Mobile ({} bytes){}", line.len(),
+            debug!("📤 Agent -> Mobile ({} bytes){}", line.len(),
                 crate::file_log_layer::content_suffix(&line, 200));
 
             if let Err(e) = ws_sender.send(Message::Text(line.into())).await {
@@ -2741,10 +2741,10 @@ where
                 }
                 break;
             }
-            info!("✅ Message sent to WebSocket successfully");
+            debug!("✅ Message sent to WebSocket successfully");
         }
 
-        info!("Agent stdout reader task ended");
+        debug!("Agent stdout reader task ended");
         let _ = shutdown_tx_clone.send(()).await;
     });
 
@@ -2767,7 +2767,7 @@ where
         match child_monitor.wait().await {
             Ok(status) => {
                 if status.success() {
-                    info!("🤖 Agent process exited successfully");
+                    debug!("🤖 Agent process exited successfully");
                 } else {
                     error!("🤖 Agent process exited with: {}", status);
                 }
@@ -2783,7 +2783,7 @@ where
     // Wait for any task to complete (which signals shutdown)
     shutdown_rx.recv().await;
 
-    info!("🔌 Connection closing, cleaning up...");
+    debug!("🔌 Connection closing, cleaning up...");
 
     // Abort all tasks
     ws_to_agent.abort();

@@ -9,14 +9,6 @@ use ratatui::{
 use crate::tui::widgets::qr_popup::{centered_rect, copy_btn_at, parse_pairing_fields, render_qr_popup};
 use crate::tui::screens::wizard::render_form_dynamic;
 
-/// Log level options shown in the picker (name, u8 value).
-pub const LOG_LEVELS: &[(&str, u8)] = &[
-    ("ERROR", 1),
-    ("WARN",  2),
-    ("INFO",  3),
-    ("DEBUG", 4),
-    ("TRACE", 5),
-];
 
 /// State for the multi-step push-configuration popup.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,8 +26,8 @@ pub enum PushPopupStep {
 pub enum PopupKind {
     /// `text_mode`: when true, show the raw pairing URL instead of the QR graphic.
     QrCode { text_mode: bool },
-    /// Interactive log-level picker; `selected` is the highlighted row.
-    LogLevel { selected: usize },
+    /// Informational popup shown when /debug is turned ON.
+    DebugInfo,
     /// Push notifications configuration (multi-step).
     PushConfig { step: PushPopupStep },
     /// Transport failed — shown instead of QR when the bridge is not running.
@@ -63,8 +55,8 @@ pub fn render_popup(
             let url = pairing_url.as_deref().unwrap_or("No pairing URL available yet.");
             render_qr_popup(frame, frame.area(), pairing_secs, qr, *text_mode, url, transport);
         }
-        PopupKind::LogLevel { selected } => {
-            render_log_level_popup(frame, *selected);
+        PopupKind::DebugInfo => {
+            render_debug_info_popup(frame);
         }
         PopupKind::PushConfig { step } => {
             render_push_popup(frame, step);
@@ -366,37 +358,63 @@ fn render_rotate_token_popup(frame: &mut Frame) {
     );
 }
 
-// ── Log level picker ──────────────────────────────────────────────────────────
+// ── Debug mode info popup ──────────────────────────────────────────────────────
 
-fn render_log_level_popup(frame: &mut Frame, selected: usize) {
-    let area = centered_rect(40, 50, frame.area());
+fn render_debug_info_popup(frame: &mut Frame) {
+    let area = centered_rect(56, 70, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::default()
-        .title(" Log Level (↑/↓ select   Enter confirm   Esc cancel) ")
+        .title(" Debug Mode Enabled ")
         .borders(Borders::ALL)
-        .style(Style::default().bg(Color::Black).fg(Color::White));
+        .style(Style::default().bg(Color::Black).fg(Color::Yellow));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let items: Vec<ListItem> = LOG_LEVELS.iter().enumerate().map(|(i, (name, _))| {
-        let label = format!("  {}  ", name);
-        let style = if i == selected {
-            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        ListItem::new(label).style(style)
-    }).collect();
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  DEBUG logs are now visible in the log panel.",
+            Style::default().fg(Color::White),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  AI message content (prompts and replies) is",
+            Style::default().fg(Color::White),
+        )),
+        Line::from(Span::styled(
+            "  being written to the log file.",
+            Style::default().fg(Color::White),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Open the log file with Aptove MCP to inspect",
+            Style::default().fg(Color::White),
+        )),
+        Line::from(Span::styled(
+            "  messages when troubleshooting issues.",
+            Style::default().fg(Color::White),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Type /debug again to disable.",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("          "),
+            Span::styled(
+                "[ Press any key to close ]",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+        ]),
+    ];
 
-    // Centre the list vertically inside the block.
-    let list_area = Rect {
-        y: inner.y + inner.height.saturating_sub(LOG_LEVELS.len() as u16) / 2,
-        height: LOG_LEVELS.len() as u16,
-        ..inner
-    };
-    frame.render_widget(List::new(items), list_area);
+    frame.render_widget(
+        Paragraph::new(lines),
+        inner,
+    );
 }
 
 // ── Update popups ─────────────────────────────────────────────────────────────

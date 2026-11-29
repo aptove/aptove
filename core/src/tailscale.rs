@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use std::process::{Command, Stdio};
-use tracing::{debug, info};
+use tracing::debug;
 
 const INSTALL_HINT: &str = "\
 Tailscale is not installed.\n\
@@ -205,7 +205,7 @@ pub fn tailscale_serve_start(port: u16, path_prefix: &str) -> Result<TailscaleSe
         );
     }
     let serve_path = format!("/{}", path_prefix);
-    info!("🔧 Configuring tailscale serve {} → localhost:{}", serve_path, port);
+    debug!("🔧 Configuring tailscale serve {} → localhost:{}", serve_path, port);
     let backend = format!("http://localhost:{}", port);
     let output = Command::new("tailscale")
         .args(["serve", "--bg", "--https=443", "--set-path", &serve_path, &backend])
@@ -215,12 +215,12 @@ pub fn tailscale_serve_start(port: u16, path_prefix: &str) -> Result<TailscaleSe
     // rather than being printed raw to the terminal (which corrupts the display).
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if !line.trim().is_empty() {
-            info!("tailscale serve: {}", line);
+            debug!("tailscale serve: {}", line);
         }
     }
     for line in String::from_utf8_lossy(&output.stderr).lines() {
         if !line.trim().is_empty() {
-            info!("tailscale serve: {}", line);
+            debug!("tailscale serve: {}", line);
         }
     }
     if !output.status.success() {

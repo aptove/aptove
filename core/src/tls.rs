@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_rustls::rustls;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 const CERT_FILENAME: &str = "cert.pem";
 const KEY_FILENAME: &str = "key.pem";
@@ -51,10 +51,10 @@ impl TlsConfig {
         }
 
         if cert_path.exists() && key_path.exists() {
-            info!("🔐 Loading existing TLS certificate");
+            debug!("🔐 Loading existing TLS certificate");
             Self::load_existing(&cert_path, &key_path)
         } else {
-            info!("🔐 Generating new self-signed TLS certificate");
+            debug!("🔐 Generating new self-signed TLS certificate");
             let result = Self::generate_new(&cert_path, &key_path, extra_sans)?;
             // Persist extra_sans for future change detection
             if !extra_sans.is_empty() {
@@ -145,7 +145,7 @@ impl TlsConfig {
         crate::file_permissions::restrict_file_to_owner(cert_path)?;
         crate::file_permissions::restrict_file_to_owner(key_path)?;
 
-        info!("✅ TLS certificate generated and saved");
+        debug!("✅ TLS certificate generated and saved");
 
         let fingerprint = Self::calculate_fingerprint(&cert_pem)?;
         let acceptor = Self::create_acceptor(&cert_pem, &key_pem)?;

@@ -103,7 +103,7 @@ impl PooledAgent {
         if let Some(tx) = self.stdout_kill_tx.take() {
             let _ = tx.send(());
         }
-        info!("Killing pooled agent process");
+        debug!("Killing pooled agent process");
         if let Err(e) = self.process.kill().await {
             error!("Failed to kill agent process: {}", e);
         }
@@ -193,7 +193,7 @@ impl AgentPool {
         // Check if we have an existing agent for this token
         if let Some(agent) = self.agents.get_mut(token) {
             if agent.is_alive() {
-                info!("Reusing existing agent for token (keep-alive)");
+                debug!("Reusing existing agent for token (keep-alive)");
                 agent.connected = true;
                 agent.disconnected_at = None;
 
@@ -213,7 +213,7 @@ impl AgentPool {
 
                 let buffered = std::mem::take(&mut agent.message_buffer);
                 if !buffered.is_empty() {
-                    info!("Replaying {} buffered messages", buffered.len());
+                    debug!("Replaying {} buffered messages", buffered.len());
                 }
 
                 let tx = agent.ws_to_agent_tx.clone();
@@ -239,7 +239,7 @@ impl AgentPool {
                 .map(|(k, _)| k.clone());
 
             if let Some(key) = oldest_idle {
-                info!("Evicting oldest idle agent to make room");
+                debug!("Evicting oldest idle agent to make room");
                 if let Some(mut agent) = self.agents.remove(&key) {
                     agent.kill().await;
                 }
@@ -347,10 +347,10 @@ impl AgentPool {
             };
             {
                 debug!(
-                    "Pooled agent stdout ({} bytes){}",
+                    "Pooled agent stdout ({} bytes)",
                     line.len(),
-                    crate::file_log_layer::content_suffix(&line, 200)
                 );
+                crate::file_log_layer::log_content_if_enabled(&line);
 
                 // Attempt to send to broadcast channel
                 match stdout_tx.send(line) {
@@ -448,7 +448,7 @@ impl AgentPool {
     /// Mark a client as disconnected. The agent stays alive for idle_timeout.
     pub fn mark_disconnected(&mut self, token: &str) {
         if let Some(agent) = self.agents.get_mut(token) {
-            info!("Client disconnected, agent entering idle state (keep-alive)");
+            debug!("Client disconnected, agent entering idle state (keep-alive)");
             agent.connected = false;
             agent.disconnected_at = Some(Instant::now());
         }
@@ -458,7 +458,7 @@ impl AgentPool {
     /// Also extracts and stores the agent name from the response.
     pub fn cache_init_response(&mut self, token: &str, response: String) {
         if let Some(agent) = self.agents.get_mut(token) {
-            info!("Cached initialize response for agent (keep-alive)");
+            debug!("Cached initialize response for agent (keep-alive)");
             // Only update name from ACP response when the user hasn't configured a custom name.
             if self.configured_agent_name.is_none() {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&response) {
@@ -470,7 +470,7 @@ impl AgentPool {
                         tokio::spawn(async move {
                             *agent_name.write().await = name_owned;
                         });
-                        info!("Agent name set to '{}' (from ACP initialize)", name);
+                        debug!("Agent name set to '{}' (from ACP initialize)", name);
                     }
                 }
             }
@@ -488,7 +488,7 @@ impl AgentPool {
     /// Cache the agent's `createSession` response so reconnections reuse the same session ID
     pub fn cache_session_response(&mut self, token: &str, response: String) {
         if let Some(agent) = self.agents.get_mut(token) {
-            info!("Cached createSession response for agent (keep-alive)");
+            debug!("Cached createSession response for agent (keep-alive)");
             agent.cached_session_response = Some(response);
         }
     }
@@ -519,7 +519,7 @@ impl AgentPool {
     pub fn clear_session_response(&mut self, token: &str) {
         if let Some(agent) = self.agents.get_mut(token) {
             if agent.cached_session_response.is_some() {
-                info!("Cleared cached session response for agent (session invalidated)");
+                debug!("Cleared cached session response for agent (session invalidated)");
                 agent.cached_session_response = None;
             }
         }
@@ -555,7 +555,7 @@ impl AgentPool {
 
         for (token, agent) in self.agents.iter_mut() {
             if !agent.is_alive() {
-                info!("Agent for token {}... died, removing", &token[..8.min(token.len())]);
+                debug!("Agent for token {}... died, removing", &token[..8.min(token.len())]);
                 to_remove.push(token.clone());
                 continue;
             }
@@ -563,7 +563,7 @@ impl AgentPool {
             if !agent.connected {
                 if let Some(disconnected_at) = agent.disconnected_at {
                     if disconnected_at.elapsed() > timeout {
-                        info!(
+                        debug!(
                             "Agent for token {}... idle for {:?}, terminating",
                             &token[..8.min(token.len())],
                             disconnected_at.elapsed()

@@ -9,7 +9,7 @@ use chrono::{Datelike, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tracing::{error, info, warn};
+use tracing::{debug, error, warn};
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -296,7 +296,7 @@ pub fn ensure_default_tasks(dir: &Path) {
     let tasks = load_tasks(dir);
     let has_compact = tasks.iter().any(|t| t.name == DEFAULT_COMPACT_MEMORY_NAME);
     if !has_compact {
-        info!("Creating default '{}' task", DEFAULT_COMPACT_MEMORY_NAME);
+        debug!("Creating default '{}' task", DEFAULT_COMPACT_MEMORY_NAME);
         let tz = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
         let task = ScheduledTask {
             id: uuid::Uuid::new_v4().to_string(),
@@ -370,7 +370,7 @@ pub async fn start_scheduler(
                     continue;
                 }
 
-                info!("⏰ Executing scheduled task: {} ({})", task.name, task.id);
+                debug!("⏰ Executing scheduled task: {} ({})", task.name, task.id);
 
                 // Get or spawn agent.
                 // Capture agent_rx so we can subscribe to the broadcast channel before
@@ -545,7 +545,7 @@ pub async fn start_scheduler(
                     continue;
                 }
 
-                info!("⏰ Task prompt sent: '{}' (session={})", task.name, session_id);
+                debug!("⏰ Task prompt sent: '{}' (session={})", task.name, session_id);
 
                 // Update task state
                 match &task.schedule {
@@ -554,7 +554,7 @@ pub async fn start_scheduler(
                         if let Err(e) = delete_task_async(&tasks_dir, &task.id).await {
                             error!("⏰ Task '{}': failed to delete task file after execution: {}", task.name, e);
                         } else {
-                            info!("⏰ One-time task '{}' completed and deleted", task.name);
+                            debug!("⏰ One-time task '{}' completed and deleted", task.name);
                         }
                     }
                     TaskSchedule::Recurring { .. } => {

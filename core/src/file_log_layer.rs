@@ -17,14 +17,14 @@ use tracing_subscriber::Layer;
 
 /// When `false` (the default), message content is stripped from log lines —
 /// only byte counts and method names are recorded.  Set to `true` via
-/// `log_message_content = true` in `common.toml` to include raw content for
+/// `log_ai_message_content = true` in `common.toml` to include raw content for
 /// debugging.  **Never enable in production: prompts and agent replies will
 /// appear in log files readable by any process that can open them.**
 static LOG_MESSAGE_CONTENT: AtomicBool = AtomicBool::new(false);
 
 /// Set whether message content should be included in log output.
 /// Call once at startup after loading `CommonConfig`.
-pub fn set_log_message_content(enabled: bool) {
+pub fn set_log_ai_message_content(enabled: bool) {
     LOG_MESSAGE_CONTENT.store(enabled, Ordering::Relaxed);
 }
 
@@ -36,6 +36,15 @@ pub fn content_suffix(text: &str, max_chars: usize) -> String {
         format!(": {}", text.chars().take(max_chars).collect::<String>())
     } else {
         String::new()
+    }
+}
+
+/// When VERBOSE mode is enabled, emits `text` as a standalone `info!` log
+/// entry so it appears in the TUI log panel regardless of the configured
+/// diagnostic log level.  When VERBOSE is off this is a no-op.
+pub fn log_content_if_enabled(text: &str) {
+    if LOG_MESSAGE_CONTENT.load(Ordering::Relaxed) {
+        tracing::info!("[VERBOSE] {}", text);
     }
 }
 
@@ -228,16 +237,16 @@ mod tests {
 
     #[test]
     fn content_suffix_hidden_by_default() {
-        set_log_message_content(false);
+        set_log_ai_message_content(false);
         assert_eq!(content_suffix("hello world", 200), "");
     }
 
     #[test]
     fn content_suffix_visible_when_enabled() {
-        set_log_message_content(true);
+        set_log_ai_message_content(true);
         assert_eq!(content_suffix("hello world", 200), ": hello world");
         // Reset so other tests are unaffected.
-        set_log_message_content(false);
+        set_log_ai_message_content(false);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use aptove_core::file_log_layer::{self, FileLogLayer};
 use aptove_core::tui::{
     app::App,
     events::AppEvent,
-    log_layer::{TuiLogLayer, level_name_to_u8},
+    log_layer::TuiLogLayer,
 };
 
 mod plugins;
@@ -36,14 +36,21 @@ async fn run_tui() -> Result<()> {
     config.save()?;
 
     let (event_tx, event_rx) = mpsc::channel::<AppEvent>(512);
-    let log_level_arc = Arc::new(AtomicU8::new(level_name_to_u8(&config.log_level)));
+    // DEBUG mode: show DEBUG logs in TUI + write AI messages to file. Otherwise INFO and above only.
+    let initial_level: u8 = if config.debug_mode { 4 } else { 3 };
+    let log_level_arc = Arc::new(AtomicU8::new(initial_level));
 
     let log_layer = TuiLogLayer::new(event_tx.clone(), Arc::clone(&log_level_arc));
     let logs_dir = CommonConfig::config_dir().join("logs");
     let file_log = FileLogLayer::new(logs_dir, config.log_file_max_mb, config.log_file_count);
-    file_log_layer::set_log_message_content(config.log_message_content);
+    file_log_layer::set_log_ai_message_content(config.debug_mode);
+    // Cap third-party crates at WARN to prevent their TRACE/DEBUG noise (raw WebSocket
+    // frames, TLS records, tokio internals) from flooding the log panel and log files.
+    // Aptove's own crates are allowed through at TRACE so the TUI level slider works.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new("trace"))
+        .with(tracing_subscriber::EnvFilter::new(
+            "warn,aptove_core=trace,aptove=trace",
+        ))
         .with(log_layer)
         .with(file_log)
         .init();
