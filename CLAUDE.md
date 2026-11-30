@@ -88,6 +88,7 @@ Each item below has a dedicated page in `docs/aptove/advanced/`:
 | Response buffering and replay | Any agent message | sessions |
 | Scheduled task execution | `session/new`, `session/prompt` (synthesized) | scheduled-task-execution |
 | Compact-memory task response suppression | Agent responses to `__task_memory_compact_*` ID | scheduled-task-execution |
+| MCP diagnostics server injection | `session/new` (params.mcpServers modified) | mcp-diagnostics |
 
 ### `bridge/*` messages (never forwarded to agent)
 

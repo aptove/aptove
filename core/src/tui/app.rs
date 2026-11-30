@@ -550,6 +550,26 @@ impl App {
                     }
                 }
             }
+            AppEvent::DiagnoseResult(result) => {
+                match result {
+                    Ok(text) => {
+                        self.log_push("Diagnostics complete.".to_string());
+                        self.popup = Some(PopupKind::DiagnoseResult {
+                            output: text,
+                            scroll: 0,
+                            is_error: false,
+                        });
+                    }
+                    Err(e) => {
+                        self.log_push_warn(format!("Diagnostics failed: {}", e));
+                        self.popup = Some(PopupKind::DiagnoseResult {
+                            output: e,
+                            scroll: 0,
+                            is_error: true,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1565,11 +1585,79 @@ impl App {
         self.log_push("Verifying push configuration — sending a test notification...".to_string());
     }
 
+    fn fire_diagnose(&mut self) {
+        let agent_command = match self.config.agent_command.clone() {
+            Some(cmd) if !cmd.is_empty() => cmd,
+            _ => {
+                self.popup = Some(PopupKind::DiagnoseResult {
+                    output: "No agent command configured. Cannot run diagnostics.".into(),
+                    scroll: 0,
+                    is_error: true,
+                });
+                return;
+            }
+        };
+        let event_tx = self.event_tx.clone();
+        let config_dir = CommonConfig::config_dir();
+
+        self.popup = Some(PopupKind::DiagnoseRunning);
+        self.log_push("Starting diagnostics — spawning AI agent...".to_string());
+
+        tokio::spawn(async move {
+            let result = crate::diagnose::run_diagnose_session(agent_command, config_dir).await;
+            let _ = event_tx.send(AppEvent::DiagnoseResult(result)).await;
+        });
+    }
+
     async fn handle_popup_key(&mut self, key: crossterm::event::KeyEvent) {
         match self.popup.clone() {
-            Some(PopupKind::DebugInfo) => {
-                // Any key dismisses the info popup.
-                self.close_popup();
+            Some(PopupKind::DebugMenu { selected }) => {
+                match key.code {
+                    KeyCode::Up => {
+                        self.popup = Some(PopupKind::DebugMenu { selected: selected.saturating_sub(1) });
+                    }
+                    KeyCode::Down => {
+                        self.popup = Some(PopupKind::DebugMenu { selected: (selected + 1).min(1) });
+                    }
+                    KeyCode::Enter => {
+                        if selected == 0 {
+                            self.close_popup();
+                        } else {
+                            self.fire_diagnose();
+                        }
+                    }
+                    KeyCode::Esc => {
+                        self.close_popup();
+                    }
+                    _ => {}
+                }
+            }
+            Some(PopupKind::DiagnoseRunning) => {
+                if key.code == KeyCode::Esc {
+                    self.close_popup();
+                }
+            }
+            Some(PopupKind::DiagnoseResult { scroll, output, is_error }) => {
+                match key.code {
+                    KeyCode::Up => {
+                        self.popup = Some(PopupKind::DiagnoseResult {
+                            output,
+                            scroll: scroll.saturating_sub(1),
+                            is_error,
+                        });
+                    }
+                    KeyCode::Down => {
+                        self.popup = Some(PopupKind::DiagnoseResult {
+                            output,
+                            scroll: scroll + 1,
+                            is_error,
+                        });
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.close_popup();
+                    }
+                    _ => {}
+                }
             }
             Some(PopupKind::PushConfig { step }) => {
             self.handle_push_popup_key(key, step).await;
@@ -1864,7 +1952,7 @@ impl App {
         crate::file_log_layer::set_log_ai_message_content(self.config.debug_mode);
         let _ = self.config.save();
         if self.config.debug_mode {
-            self.popup = Some(PopupKind::DebugInfo);
+            self.popup = Some(PopupKind::DebugMenu { selected: 0 });
         } else {
             self.log_push("DEBUG mode OFF — debug logs hidden, AI content no longer logged.".to_string());
         }

@@ -26,8 +26,13 @@ pub enum PushPopupStep {
 pub enum PopupKind {
     /// `text_mode`: when true, show the raw pairing URL instead of the QR graphic.
     QrCode { text_mode: bool },
-    /// Informational popup shown when /debug is turned ON.
-    DebugInfo,
+    /// Debug mode info + diagnose option. `selected`: 0 = Close, 1 = Run Diagnostics.
+    DebugMenu { selected: usize },
+    /// Diagnostic is running — shows a spinner/status message.
+    DiagnoseRunning,
+    /// Diagnostic results — scrollable text output from the AI.
+    /// `is_error` = true when the output is an error message.
+    DiagnoseResult { output: String, scroll: usize, is_error: bool },
     /// Push notifications configuration (multi-step).
     PushConfig { step: PushPopupStep },
     /// Transport failed — shown instead of QR when the bridge is not running.
@@ -55,8 +60,14 @@ pub fn render_popup(
             let url = pairing_url.as_deref().unwrap_or("No pairing URL available yet.");
             render_qr_popup(frame, frame.area(), pairing_secs, qr, *text_mode, url, transport);
         }
-        PopupKind::DebugInfo => {
-            render_debug_info_popup(frame);
+        PopupKind::DebugMenu { selected } => {
+            render_debug_menu_popup(frame, *selected);
+        }
+        PopupKind::DiagnoseRunning => {
+            render_diagnose_running_popup(frame);
+        }
+        PopupKind::DiagnoseResult { output, scroll, is_error } => {
+            render_diagnose_result_popup(frame, output, *scroll, *is_error);
         }
         PopupKind::PushConfig { step } => {
             render_push_popup(frame, step);
@@ -358,9 +369,9 @@ fn render_rotate_token_popup(frame: &mut Frame) {
     );
 }
 
-// ── Debug mode info popup ──────────────────────────────────────────────────────
+// ── Debug mode menu popup ──────────────────────────────────────────────────────
 
-fn render_debug_info_popup(frame: &mut Frame) {
+fn render_debug_menu_popup(frame: &mut Frame, selected: usize) {
     let area = centered_rect(56, 70, frame.area());
     frame.render_widget(Clear, area);
 
@@ -401,19 +412,95 @@ fn render_debug_info_popup(frame: &mut Frame) {
             "  Type /debug again to disable.",
             Style::default().fg(Color::DarkGray),
         )),
-        Line::from(""),
-        Line::from(vec![
-            Span::raw("          "),
-            Span::styled(
-                "[ Press any key to close ]",
-                Style::default().fg(Color::Black).bg(Color::Yellow),
-            ),
-        ]),
     ];
 
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    // Menu options
+    let options = ["Close", "Run Diagnostics"];
+    let btn_y = inner.y + inner.height.saturating_sub(3);
+    for (i, label) in options.iter().enumerate() {
+        let style = if i == selected {
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let prefix = if i == selected { " > " } else { "   " };
+        frame.render_widget(
+            Paragraph::new(format!("{}[ {} ]", prefix, label)).style(style),
+            Rect { y: btn_y + i as u16, height: 1, ..inner },
+        );
+    }
+
+    // Hint
     frame.render_widget(
-        Paragraph::new(lines),
+        Paragraph::new("\u{2191}/\u{2193} navigate   Enter select   Esc close")
+            .style(Style::default().fg(Color::DarkGray)),
+        Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner },
+    );
+}
+
+// ── Diagnose running popup ────────────────────────────────────────────────────
+
+fn render_diagnose_running_popup(frame: &mut Frame) {
+    let area = centered_rect(56, 30, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .title(" Diagnostics ")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Black).fg(Color::Cyan));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    frame.render_widget(
+        Paragraph::new("\n  Running diagnostics...\n\n  Asking AI to analyze Aptove logs\n  and configuration.")
+            .style(Style::default().fg(Color::White)),
         inner,
+    );
+
+    frame.render_widget(
+        Paragraph::new("Esc cancel")
+            .style(Style::default().fg(Color::DarkGray)),
+        Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner },
+    );
+}
+
+// ── Diagnose result popup ─────────────────────────────────────────────────────
+
+fn render_diagnose_result_popup(frame: &mut Frame, output: &str, scroll: usize, is_error: bool) {
+    use ratatui::widgets::Wrap;
+    let area = centered_rect(80, 85, frame.area());
+    frame.render_widget(Clear, area);
+
+    let title = if is_error { " Diagnostics — Error " } else { " Diagnostic Report " };
+    let border_color = if is_error { Color::Red } else { Color::Cyan };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::Black).fg(border_color));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let text_color = if is_error { Color::Red } else { Color::White };
+    let content_area = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height.saturating_sub(1),
+    };
+
+    // Wrap the output and apply scroll offset.
+    let paragraph = Paragraph::new(output)
+        .style(Style::default().fg(text_color))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll as u16, 0));
+    frame.render_widget(paragraph, content_area);
+
+    frame.render_widget(
+        Paragraph::new("\u{2191}/\u{2193} scroll   Esc close")
+            .style(Style::default().fg(Color::DarkGray)),
+        Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner },
     );
 }
 

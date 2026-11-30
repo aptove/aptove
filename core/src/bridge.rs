@@ -1791,7 +1791,7 @@ where
                                     }
                                     continue; // Don't forward session/load to agent
                                 }
-                                // Track session/new request IDs
+                                // Track session/new request IDs and inject MCP diagnostics server
                                 if method == Some("session/new") {
                                     if let Some(id) = v.get("id") {
                                         debug!("📋 Tracking session/new request id={}", id);
@@ -1799,6 +1799,13 @@ where
                                             *guard = Some(id.clone());
                                         }
                                     }
+                                    // Inject aptove-diagnostics MCP server so the AI can
+                                    // self-diagnose when users ask about issues.
+                                    let mcp_dir = config_dir_for_task1
+                                        .as_deref()
+                                        .unwrap_or_else(|| std::path::Path::new(".aptove"));
+                                    text = inject_aptove_mcp(&text, mcp_dir);
+                                    debug!("🔧 Injected aptove-diagnostics MCP server into session/new");
                                 }
                             }
                         }
@@ -2994,6 +3001,36 @@ async fn files_content_response(working_dir: &std::path::Path, path: &str) -> St
     }
 }
 
+/// Inject the `aptove-diagnostics` MCP server into a `session/new` JSON message.
+/// The MCP server is added to the `mcpServers` array in `params`, creating it if absent.
+/// Returns the modified message, or the original on parse failure.
+pub fn inject_aptove_mcp(msg: &str, config_dir: &std::path::Path) -> String {
+    let mut v: serde_json::Value = match serde_json::from_str(msg) {
+        Ok(v) => v,
+        Err(_) => return msg.to_string(),
+    };
+    if let Some(params) = v.get_mut("params") {
+        let dir_str = config_dir.to_string_lossy().to_string();
+        // Use the current executable's full path so the MCP server can be found
+        // even when aptove is not installed in $PATH (e.g. dev builds).
+        let command = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "aptove".to_string());
+        let entry = serde_json::json!({
+            "type": "stdio",
+            "name": "aptove-diagnostics",
+            "command": command,
+            "args": ["mcp", "--config-dir", dir_str],
+            "env": []
+        });
+        match params.get_mut("mcpServers").and_then(|s| s.as_array_mut()) {
+            Some(arr) => arr.push(entry),
+            None => { params["mcpServers"] = serde_json::json!([entry]); }
+        }
+    }
+    v.to_string()
+}
+
 #[cfg(test)]
 mod forwarded_ip_tests {
     use super::*;
@@ -3234,5 +3271,56 @@ mod memory_consolidation_tests {
     #[test]
     fn accepts_equal_or_larger() {
         assert!(should_write_consolidated_memory(1500, 1000));
+    }
+}
+
+#[cfg(test)]
+mod inject_mcp_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn injects_mcp_into_session_new_with_empty_servers() {
+        let msg = r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#;
+        let result = inject_aptove_mcp(msg, Path::new("/home/user/.aptove"));
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let servers = v.pointer("/params/mcpServers").unwrap().as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "aptove-diagnostics");
+        assert_eq!(servers[0]["type"], "stdio");
+        // command is the current exe path (or "aptove" fallback)
+        assert!(servers[0]["command"].as_str().unwrap().len() > 0);
+        assert_eq!(servers[0]["args"][0], "mcp");
+        assert_eq!(servers[0]["args"][1], "--config-dir");
+        assert_eq!(servers[0]["args"][2], "/home/user/.aptove");
+        assert_eq!(servers[0]["env"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn preserves_existing_mcp_servers() {
+        let msg = r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[{"type":"stdio","name":"existing","command":"foo","args":[],"env":[]}]}}"#;
+        let result = inject_aptove_mcp(msg, Path::new("/cfg"));
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let servers = v.pointer("/params/mcpServers").unwrap().as_array().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0]["name"], "existing");
+        assert_eq!(servers[1]["name"], "aptove-diagnostics");
+    }
+
+    #[test]
+    fn creates_mcp_servers_array_if_missing() {
+        let msg = r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp"}}"#;
+        let result = inject_aptove_mcp(msg, Path::new("/cfg"));
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let servers = v.pointer("/params/mcpServers").unwrap().as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], "aptove-diagnostics");
+    }
+
+    #[test]
+    fn returns_original_on_invalid_json() {
+        let msg = "not json";
+        let result = inject_aptove_mcp(msg, Path::new("/cfg"));
+        assert_eq!(result, "not json");
     }
 }

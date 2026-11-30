@@ -63,7 +63,7 @@ auth_token = "base64urltoken"                         # auto-generated
 agent_command = "claude-code-acp"  # set by setup wizard
 
 keep_alive = true    # prevent system sleep while Aptove Router is running
-log_level  = "WARN"  # ERROR / WARN / INFO / DEBUG / TRACE
+debug_mode = false   # set true to enable debug logs + AI message logging (or toggle with /debug)
 
 log_file_max_mb = 10  # max size per log file in MB before rotation (default: 10)
 log_file_count  = 5   # number of log files to keep (default: 5)
@@ -127,7 +127,7 @@ Type these in the input bar while Aptove Router is running:
 | `/transport` | Change the transport |
 | `/push` | Configure push notifications |
 | `/keep-alive` | Toggle to prevent the computer to sleep |
-| `/log-level` | Change log verbosity (default: WARN) |
+| `/debug` | Toggle DEBUG mode — enables debug logs, AI message logging, and opens the diagnostics menu |
 | `/quit` | Exit Aptove |
 
 ---
@@ -285,11 +285,9 @@ The agent process is spawned as a subprocess via stdio. Aptove Router handles th
 ### Debugging
 
 ```bash
-# Change log verbosity via TUI
-# Type /log-level and select DEBUG or TRACE
-
-# Or set it permanently in common.toml
-log_level = "DEBUG"
+# Enable DEBUG mode via TUI: type /debug
+# Or set it permanently in common.toml:
+debug_mode = true
 
 # Test agent command independently
 echo '{"jsonrpc":"2.0","method":"initialize","id":1}' | claude-code-acp

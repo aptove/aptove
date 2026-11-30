@@ -55,6 +55,8 @@ pub enum AppEvent {
     UpdateProgress(String),
     /// Self-update completed. Ok = new version string; Err = error message.
     UpdateComplete(Result<String, String>),
+    /// Diagnostic completed. Ok = AI analysis text; Err = error message.
+    DiagnoseResult(Result<String, String>),
 }
 
 /// Commands sent from the TUI to the bridge runner.

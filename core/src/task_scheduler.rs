@@ -391,15 +391,26 @@ pub async fn start_scheduler(
                     }
                 };
 
-                // Send session/new
+                // Send session/new (with aptove-diagnostics MCP server injected)
                 let session_new_id = format!("__task_session_new_{}", uuid::Uuid::new_v4().simple());
+                let config_dir = tasks_dir.parent().unwrap_or(tasks_dir.as_path());
+                let mcp_command = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "aptove".to_string());
+                let mcp_entry = serde_json::json!({
+                    "type": "stdio",
+                    "name": "aptove-diagnostics",
+                    "command": mcp_command,
+                    "args": ["mcp", "--config-dir", config_dir.to_string_lossy().as_ref()],
+                    "env": []
+                });
                 let session_new = serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": session_new_id,
                     "method": "session/new",
                     "params": {
                         "cwd": cwd,
-                        "mcpServers": []
+                        "mcpServers": [mcp_entry]
                     }
                 });
                 if let Err(e) = ws_to_agent_tx.send(session_new.to_string()).await {

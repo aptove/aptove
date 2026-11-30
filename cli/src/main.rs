@@ -23,6 +23,12 @@ async fn main() -> Result<()> {
     // and self_update/ureq both use rustls; without this call rustls panics at runtime).
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    // `aptove mcp [--config-dir <path>]` — run the MCP diagnostic server (stdio).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("mcp") {
+        return aptove_core::mcp::run_mcp_server(&args[2..]).await;
+    }
+
     // Register OSS transports: Local and Tailscale.
     transport::init(plugins::oss_transports());
 
