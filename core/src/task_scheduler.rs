@@ -271,58 +271,6 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Default tasks
-// ---------------------------------------------------------------------------
-
-const DEFAULT_COMPACT_MEMORY_NAME: &str = "Compact Memory";
-
-const DEFAULT_COMPACT_MEMORY_PROMPT: &str = "\
-[SYSTEM: Memory Compaction]\n\
-Read the current <memory> content. Consolidate, deduplicate, remove outdated entries, \
-and resolve contradictions. Keep the content well-organized with clear sections. \
-Respond with ONLY the cleaned content wrapped in exactly these XML tags — no other text before or after:\n\n\
-<merged_memory>\n\
-(consolidated content here)\n\
-</merged_memory>";
-
-/// Ensure the default "Compact Memory" task exists. Creates it if missing.
-///
-/// **Missed-run handling:** When the bridge restarts after being down, tasks whose
-/// `next_run_at` is in the past will fire once on the first scheduler tick. For
-/// recurring tasks, `compute_next_run` then advances to the next future slot —
-/// so only one catch-up execution happens per task, not a backlog of missed runs.
-/// One-time past tasks execute once and their file is deleted.
-pub fn ensure_default_tasks(dir: &Path) {
-    let tasks = load_tasks(dir);
-    let has_compact = tasks.iter().any(|t| t.name == DEFAULT_COMPACT_MEMORY_NAME);
-    if !has_compact {
-        debug!("Creating default '{}' task", DEFAULT_COMPACT_MEMORY_NAME);
-        let tz = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
-        let task = ScheduledTask {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: DEFAULT_COMPACT_MEMORY_NAME.to_string(),
-            prompt: DEFAULT_COMPACT_MEMORY_PROMPT.to_string(),
-            schedule: TaskSchedule::Recurring {
-                frequency: Frequency::Daily,
-                time: "04:00".to_string(),
-                day_of_week: None,
-                day_of_month: None,
-                timezone: tz,
-            },
-            enabled: true,
-            created_at: Utc::now().to_rfc3339(),
-            last_run_at: None,
-            next_run_at: None,
-        };
-        let mut task_with_next = task;
-        task_with_next.next_run_at = compute_next_run(&task_with_next);
-        if let Err(e) = save_task(dir, &task_with_next) {
-            error!("Failed to create default task: {}", e);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Scheduler
 // ---------------------------------------------------------------------------
 
@@ -514,25 +462,7 @@ pub async fn start_scheduler(
                     "text": prompt_text
                 }));
 
-                // Determine if this is the compact memory task — suppress its response
-                let is_compact_memory = task.name == DEFAULT_COMPACT_MEMORY_NAME;
-                let req_id = if is_compact_memory {
-                    format!("__task_memory_compact_{}", uuid::Uuid::new_v4().simple())
-                } else {
-                    format!("__task_prompt_{}", uuid::Uuid::new_v4().simple())
-                };
-
-                if is_compact_memory {
-                    let suppress_id = {
-                        let pool_guard = pool.read().await;
-                        pool_guard.get_suppress_response_id(&token)
-                    };
-                    if let Some(suppress_arc) = suppress_id {
-                        if let Ok(mut guard) = suppress_arc.lock() {
-                            *guard = Some(req_id.clone());
-                        }
-                    }
-                }
+                let req_id = format!("__task_prompt_{}", uuid::Uuid::new_v4().simple());
 
                 let prompt_msg = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -671,27 +601,6 @@ mod tests {
 
         delete_task(dir.path(), &task.id).unwrap();
         assert_eq!(load_tasks(dir.path()).len(), 0);
-    }
-
-    #[test]
-    fn test_ensure_default_tasks_creates_compact() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load_tasks(dir.path()).len(), 0);
-
-        ensure_default_tasks(dir.path());
-        let tasks = load_tasks(dir.path());
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].name, DEFAULT_COMPACT_MEMORY_NAME);
-        assert!(tasks[0].enabled);
-        assert!(tasks[0].next_run_at.is_some());
-    }
-
-    #[test]
-    fn test_ensure_default_tasks_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        ensure_default_tasks(dir.path());
-        ensure_default_tasks(dir.path());
-        assert_eq!(load_tasks(dir.path()).len(), 1);
     }
 
     #[test]

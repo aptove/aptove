@@ -306,7 +306,6 @@ pub async fn run_bridge(
         let _ = std::fs::create_dir_all(&tasks_dir);
         let _ = crate::file_permissions::restrict_dir_to_owner(&tasks_dir);
     }
-    crate::task_scheduler::ensure_default_tasks(&tasks_dir);
     bridge = bridge.with_tasks_dir(tasks_dir.clone());
 
     // Spawn the task scheduler
