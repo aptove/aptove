@@ -241,13 +241,23 @@ pub async fn run_bridge(
         None
     };
 
+    // Channel: bridge → TUI, notifies when an iOS client updates the agent command.
+    let (cmd_changed_tx, mut cmd_changed_rx) = mpsc::channel::<String>(4);
+    let event_tx_cmd = event_tx.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_changed_rx.recv().await {
+            let _ = event_tx_cmd.send(AppEvent::AgentCommandUpdated(cmd)).await;
+        }
+    });
+
     let mut bridge = StdioBridge::new(agent_command.clone(), port)
         .with_bind_addr(bind_address)
         .with_auth_token(Some(config.auth_token.clone()))
         .with_pairing(Arc::clone(&pm))
         .with_bridge_agent_id(config.agent_id.clone())
         .with_agent_name(agent_name.clone())
-        .with_config_dir(config_dir.clone());
+        .with_config_dir(config_dir.clone())
+        .with_agent_cmd_changed_tx(cmd_changed_tx);
 
     if let Some(tls) = tls_config {
         bridge = bridge.with_tls(tls);

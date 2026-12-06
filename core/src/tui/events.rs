@@ -57,6 +57,8 @@ pub enum AppEvent {
     UpdateComplete(Result<String, String>),
     /// Diagnostic completed. Ok = AI analysis text; Err = error message.
     DiagnoseResult(Result<String, String>),
+    /// iOS client sent bridge/setAgentCommand — the in-memory config needs updating.
+    AgentCommandUpdated(String),
 }
 
 /// Commands sent from the TUI to the bridge runner.

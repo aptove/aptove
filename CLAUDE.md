@@ -114,6 +114,7 @@ Each item below has a dedicated page in `docs/aptove/advanced/`:
 | bridge → client | `bridge/agentError` | Notify that the AI agent process failed to start; params: `{ bridgeAgentId, error, code }` — sent before closing the connection so the client can create the agent entity with an AI-offline indicator |
 | client → bridge | `bridge/ping` | Lightweight health check; bridge responds with `bridge/pong` and holds the connection open without spawning an agent (no pool slot consumed) |
 | bridge → client | `bridge/pong` | Response to `bridge/ping` |
+| client → bridge | `bridge/setAgentCommand` | Update the AI agent command; params: `{ command }` — bridge persists to `common.toml`, kills all running agents, and lets iOS reconnect with a fresh agent |
 
 ---
 
@@ -195,6 +196,19 @@ ready_rx.await.ok();
 ---
 
 ## Testing
+
+### CRITICAL: Modifying Existing Tests Requires User Confirmation
+
+**Before editing or deleting any existing test** — even in auto-approve / bypass-permissions mode — you MUST stop and ask the user for explicit confirmation. This applies to:
+
+- Changing assertions in an existing test function
+- Removing or disabling (`#[ignore]`) existing test cases
+- Altering test setup/teardown in a way that changes what is covered
+- Weakening a test to make it pass (loosening assertions, reducing scope)
+
+Adding brand-new `#[test]` functions or new test files for new features does NOT require confirmation.
+
+---
 
 When adding a new feature or changing existing behaviour, you **must**:
 

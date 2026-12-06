@@ -133,6 +133,9 @@ pub struct StdioBridge {
     config_dir: Option<PathBuf>,
     /// Directory for scheduled task JSON files (`~/.aptove/projects/<cwd>/tasks/`).
     tasks_dir: Option<PathBuf>,
+    /// Notifies the TUI when an iOS client updates the agent command via
+    /// `bridge/setAgentCommand`, so the TUI's in-memory config stays in sync.
+    agent_cmd_changed_tx: Option<mpsc::Sender<String>>,
 }
 
 impl StdioBridge {
@@ -159,6 +162,7 @@ impl StdioBridge {
             agent_name: String::new(),
             config_dir: None,
             tasks_dir: None,
+            agent_cmd_changed_tx: None,
         }
     }
 
@@ -197,6 +201,12 @@ impl StdioBridge {
     /// Set the config directory for persisting name changes from `bridge/setAgentName`.
     pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
         self.config_dir = Some(dir);
+        self
+    }
+
+    /// Set a channel to notify the TUI when an iOS client updates the agent command.
+    pub fn with_agent_cmd_changed_tx(mut self, tx: mpsc::Sender<String>) -> Self {
+        self.agent_cmd_changed_tx = Some(tx);
         self
     }
 
@@ -375,6 +385,7 @@ impl StdioBridge {
                             let agent_name = self.agent_name.clone();
                             let config_dir = self.config_dir.clone();
                             let tasks_dir = self.tasks_dir.clone();
+                            let cmd_changed_tx = self.agent_cmd_changed_tx.clone();
 
                             tokio::spawn(async move {
                                 // Register connection
@@ -384,7 +395,7 @@ impl StdioBridge {
                                     // TLS connection
                                     match tls.acceptor.accept(stream).await {
                                         Ok(tls_stream) => {
-                                            handle_connection_generic(tls_stream, agent_handle, auth_token, pairing_manager, agent_pool, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir).await
+                                            handle_connection_generic(tls_stream, agent_handle, auth_token, pairing_manager, agent_pool, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
                                         }
                                         Err(e) => {
                                             warn!("🚫 TLS handshake failed: {}", e);
@@ -393,7 +404,7 @@ impl StdioBridge {
                                     }
                                 } else {
                                     // Plain TCP connection
-                                    handle_connection_generic(stream, agent_handle, auth_token, pairing_manager, agent_pool, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir).await
+                                    handle_connection_generic(stream, agent_handle, auth_token, pairing_manager, agent_pool, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
                                 };
 
                                 // Always remove connection when done
@@ -493,6 +504,7 @@ async fn handle_connection_generic<S>(
     agent_name: String,
     config_dir: Option<PathBuf>,
     tasks_dir: Option<PathBuf>,
+    cmd_changed_tx: Option<mpsc::Sender<String>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -551,7 +563,7 @@ where
     let prefixed_stream = PrefixedStream::new(request_bytes, stream);
     
     // Continue with WebSocket handling
-    handle_websocket_connection(prefixed_stream, agent_handle, auth_token, agent_pool, push_relay, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir).await
+    handle_websocket_connection(prefixed_stream, agent_handle, auth_token, agent_pool, push_relay, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
 }
 
 /// Handle a pairing request - validate the code and return connection details
@@ -966,7 +978,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 /// Handle WebSocket connection after initial HTTP parsing
-async fn handle_websocket_connection<S>(stream: S, agent_handle: AgentHandle, auth_token: Arc<Option<String>>, agent_pool: Option<Arc<tokio::sync::RwLock<AgentPool>>>, push_relay: Option<Arc<PushRelayClient>>, working_dir: PathBuf, slash_commands: Arc<Vec<SlashCommandConfig>>, memory_path: Option<PathBuf>, memory_max_bytes: u64, ws_max_message_bytes: usize, bridge_agent_id: String, agent_name: String, config_dir: Option<PathBuf>, tasks_dir: Option<PathBuf>) -> Result<()>
+async fn handle_websocket_connection<S>(stream: S, agent_handle: AgentHandle, auth_token: Arc<Option<String>>, agent_pool: Option<Arc<tokio::sync::RwLock<AgentPool>>>, push_relay: Option<Arc<PushRelayClient>>, working_dir: PathBuf, slash_commands: Arc<Vec<SlashCommandConfig>>, memory_path: Option<PathBuf>, memory_max_bytes: u64, ws_max_message_bytes: usize, bridge_agent_id: String, agent_name: String, config_dir: Option<PathBuf>, tasks_dir: Option<PathBuf>, cmd_changed_tx: Option<mpsc::Sender<String>>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1051,7 +1063,7 @@ where
         } else {
             if let AgentHandle::Command(ref cmd_arc) = agent_handle {
                 let cmd = cmd_arc.lock().unwrap().clone();
-                handle_websocket_pooled(ws_stream, cmd, client_token, pool, push_relay, working_dir.clone(), slash_commands, device_client_id, memory_path, memory_max_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir).await
+                handle_websocket_pooled(ws_stream, cmd, Some(Arc::clone(cmd_arc)), client_token, pool, push_relay, working_dir.clone(), slash_commands, device_client_id, memory_path, memory_max_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
             } else {
                 // InProcess handles don't support pooling yet; fall back to per-connection
                 handle_websocket_with_handle(ws_stream, agent_handle, push_relay, working_dir).await
@@ -1073,18 +1085,23 @@ async fn bridge_handshake<S>(
     bridge_agent_id: &str,
     working_dir: &std::path::Path,
     agent_name: &str,
+    agent_command: Option<&str>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut params = serde_json::json!({
+        "bridgeAgentId": bridge_agent_id,
+        "cwd": working_dir.to_string_lossy(),
+        "agentName": agent_name
+    });
+    if let Some(cmd) = agent_command {
+        params["agentCommand"] = serde_json::Value::String(cmd.to_string());
+    }
     let msg = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "bridge/identify",
-        "params": {
-            "bridgeAgentId": bridge_agent_id,
-            "cwd": working_dir.to_string_lossy(),
-            "agentName": agent_name
-        }
+        "params": params
     });
     ws_sender.send(Message::Text(serde_json::to_string(&msg)?.into())).await
         .context("Failed to send bridge/identify")?;
@@ -1095,6 +1112,7 @@ where
 async fn handle_websocket_pooled<S>(
     ws_stream: tokio_tungstenite::WebSocketStream<S>,
     agent_command: String,
+    cmd_arc: Option<Arc<std::sync::Mutex<String>>>,
     token: String,
     pool: Arc<tokio::sync::RwLock<AgentPool>>,
     push_relay: Option<Arc<PushRelayClient>>,
@@ -1107,6 +1125,7 @@ async fn handle_websocket_pooled<S>(
     agent_name: String,
     config_dir: Option<PathBuf>,
     tasks_dir: Option<PathBuf>,
+    cmd_changed_tx: Option<mpsc::Sender<String>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1116,7 +1135,7 @@ where
     // Bridge protocol handshake — must be the very first message sent to the client,
     // before any ACP exchange. The mobile app validates bridgeAgentId here and
     // disconnects immediately if it doesn't match the expected bridge.
-    bridge_handshake(&mut ws_sender, &bridge_agent_id, &working_dir, &agent_name).await?;
+    bridge_handshake(&mut ws_sender, &bridge_agent_id, &working_dir, &agent_name, Some(&agent_command)).await?;
 
     // Pre-read the first client message to check for bridge/ping health checks before
     // spawning an agent. Normal connections send `initialize` here; health-check
@@ -1364,6 +1383,8 @@ where
     let bridge_agent_id_task1 = bridge_agent_id.clone();
     let pool_for_set_name = Arc::clone(&pool);
     let config_dir_for_task1 = config_dir.clone();
+    let cmd_arc_for_set_cmd = cmd_arc.clone();
+    let cmd_changed_tx_for_task1 = cmd_changed_tx.clone();
     let working_dir_for_task1 = working_dir.clone();
     let tasks_dir_for_task1 = tasks_dir.clone();
     let mut ws_to_agent = tokio::spawn(async move {
@@ -1464,6 +1485,35 @@ where
                                     info!("Agent name updated to '{}'", name);
                                 }
                                 continue; // Always skip — never forward to agent
+                            }
+                            if method == Some("bridge/setAgentCommand") {
+                                if let Some(cmd) = v.pointer("/params/command").and_then(|c| c.as_str()) {
+                                    let cmd = cmd.to_string();
+                                    // Hot-reload: update the shared command arc so the next spawned
+                                    // agent uses the new command without restarting the bridge transport.
+                                    if let Some(ref arc) = cmd_arc_for_set_cmd {
+                                        *arc.lock().unwrap() = cmd.clone();
+                                    }
+                                    // Kill all pool agents — iOS reconnects to the still-running
+                                    // bridge and gets a fresh agent with the new command.
+                                    {
+                                        let mut pool = pool_for_set_name.write().await;
+                                        pool.kill_all_agents().await;
+                                    }
+                                    // Persist to common.toml so the command survives restarts.
+                                    if let Some(ref dir) = config_dir_for_task1 {
+                                        if let Ok(mut cfg) = crate::common_config::CommonConfig::load_from_dir(dir) {
+                                            cfg.agent_command = Some(cmd.clone());
+                                            let _ = cfg.save_to_dir(dir);
+                                        }
+                                    }
+                                    info!("🔄 Agent command updated to: '{}'", cmd);
+                                    // Notify the TUI so its in-memory config stays in sync.
+                                    if let Some(ref tx) = cmd_changed_tx_for_task1 {
+                                        let _ = tx.try_send(cmd.clone());
+                                    }
+                                }
+                                continue; // Never forward to agent
                             }
                             if method == Some("bridge/files/list") {
                                 let path = v.pointer("/params/path")

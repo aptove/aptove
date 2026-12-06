@@ -570,6 +570,11 @@ impl App {
                     }
                 }
             }
+            AppEvent::AgentCommandUpdated(cmd) => {
+                // iOS client updated the agent command — sync the in-memory config so
+                // /agent and the wizard pre-fill show the current value.
+                self.config.agent_command = Some(cmd);
+            }
         }
     }
 
