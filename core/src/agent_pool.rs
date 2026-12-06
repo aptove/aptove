@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 use crate::push::PushRelayClient;
@@ -76,6 +76,11 @@ pub struct PooledAgent {
     /// on every reconnect. Cleared when `notify()` fails so re-registration
     /// happens on the next connect.
     pub registered_push_tokens: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Maps persistent device_client_id → eviction signal sender.
+    /// When a device reconnects (same persistent X-Client-Id), the new connection
+    /// sends the eviction signal to the stale old connection, closing it before
+    /// both are simultaneously subscribed to the broadcast channel.
+    pub connected_clients: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>,
     /// Signals the stdout-reader background task to stop immediately.
     /// Sending on this closes the broadcast channel, which makes Task 2 in
     /// bridge.rs receive RecvError::Closed and send a WebSocket Close frame to
@@ -428,6 +433,7 @@ impl AgentPool {
             agent_name: agent_name_shared,
             suppress_response_id: Arc::new(std::sync::Mutex::new(None)),
             registered_push_tokens: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            connected_clients: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         self.agents.insert(token.to_string(), pooled);
@@ -1251,5 +1257,113 @@ mod tests {
         assert!(cached_session.is_none(), "dead agent's cached session should not carry over");
 
         pool.shutdown_all().await;
+    }
+
+    // ── connected_clients eviction (duplicate-response prevention) ───
+
+    /// A fresh PooledAgent has an empty eviction map — no prior connections.
+    #[tokio::test]
+    async fn connected_clients_starts_empty() {
+        let mut pool = AgentPool::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+
+        let agent = pool.agents.get("token_a").unwrap();
+        assert!(
+            agent.connected_clients.lock().unwrap().is_empty(),
+            "connected_clients should be empty on fresh spawn"
+        );
+
+        pool.shutdown_all().await;
+    }
+
+    /// When the same device reconnects, inserting its device_client_id again
+    /// displaces the old sender and returns it, so the caller can send the
+    /// eviction signal to the stale connection.
+    #[tokio::test]
+    async fn same_device_reconnect_delivers_eviction_signal() {
+        let mut pool = AgentPool::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+
+        let clients = pool
+            .agents
+            .get("token_a")
+            .unwrap()
+            .connected_clients
+            .clone();
+
+        // First connection from device-X registers its eviction receiver.
+        let (tx1, rx1) = oneshot::channel::<()>();
+        clients.lock().unwrap().insert("device-X".to_string(), tx1);
+
+        // Same device reconnects — inserts a new sender, gets the old one back.
+        let (tx2, _rx2) = oneshot::channel::<()>();
+        let old_tx = clients.lock().unwrap().insert("device-X".to_string(), tx2);
+
+        assert!(
+            old_tx.is_some(),
+            "inserting the same device_client_id should displace the old sender"
+        );
+
+        // The new connection fires the eviction signal on the old sender.
+        old_tx.unwrap().send(()).unwrap();
+
+        // The stale connection's receiver resolves — it can now close.
+        rx1.await.expect("eviction signal must reach the stale connection's receiver");
+
+        pool.shutdown_all().await;
+    }
+
+    /// Two different device IDs must not displace each other.
+    /// Multi-device use (e.g. iPhone + iPad connected simultaneously) is intentional.
+    #[tokio::test]
+    async fn different_devices_do_not_evict_each_other() {
+        let mut pool = AgentPool::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+
+        let clients = pool
+            .agents
+            .get("token_a")
+            .unwrap()
+            .connected_clients
+            .clone();
+
+        let (tx_a, _rx_a) = oneshot::channel::<()>();
+        let (tx_b, _rx_b) = oneshot::channel::<()>();
+        clients.lock().unwrap().insert("device-A".to_string(), tx_a);
+        let displaced = clients.lock().unwrap().insert("device-B".to_string(), tx_b);
+
+        assert!(
+            displaced.is_none(),
+            "inserting a different device_client_id must not displace an existing entry"
+        );
+        assert_eq!(
+            clients.lock().unwrap().len(),
+            2,
+            "both devices should coexist in the eviction map"
+        );
+
+        pool.shutdown_all().await;
+    }
+
+    /// The eviction receiver stays unresolved until the signal is explicitly sent.
+    /// This is a pure sync test — no pool or process needed.
+    #[test]
+    fn eviction_rx_is_pending_until_signal_sent() {
+        let (tx, mut rx) = oneshot::channel::<()>();
+
+        // Before signal: receiver is not ready.
+        assert!(
+            rx.try_recv().is_err(),
+            "eviction receiver must be pending before the signal is sent"
+        );
+
+        // Send eviction signal.
+        tx.send(()).unwrap();
+
+        // After signal: receiver resolves.
+        assert!(
+            rx.try_recv().is_ok(),
+            "eviction receiver must resolve immediately after the signal is sent"
+        );
     }
 }

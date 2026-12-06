@@ -1231,7 +1231,33 @@ where
     } else {
         debug!("🆕 Started new agent session");
     }
-    
+
+    // Evict any stale connection from the same device.
+    // When iOS perceives a disconnect and reconnects, the bridge may still have the
+    // previous connection alive (TCP keepalive hasn't expired). The persistent
+    // device_client_id lets us identify the reconnect and signal the old connection
+    // to close, preventing both from being subscribed to the broadcast channel
+    // simultaneously (which would cause duplicate AI responses on the device).
+    //
+    // Returns Some(rx) if the eviction signal was registered; None if the agent
+    // entry was not found in the pool (should not happen in normal flow). Task 2
+    // uses pending() as a substitute when None so its select loop is unaffected.
+    let evict_rx_opt: Option<tokio::sync::oneshot::Receiver<()>> = {
+        let pool_read = pool.read().await;
+        if let Some(agent) = pool_read.agents.get(&token) {
+            let (evict_tx, evict_rx) = tokio::sync::oneshot::channel::<()>();
+            let old_tx = agent.connected_clients.lock().unwrap()
+                .insert(device_client_id.clone(), evict_tx);
+            if let Some(old) = old_tx {
+                info!("🔁 Evicting stale connection for device {} (reconnect detected)", device_client_id);
+                let _ = old.send(());
+            }
+            Some(evict_rx)
+        } else {
+            None
+        }
+    };
+
     // Memory injection: start as false (inject on first session/prompt).
     // Set to true only when reusing an agent with a session/load (resume) — memory already in context.
     let mut initial_memory_injected = false;
@@ -1968,6 +1994,16 @@ where
         // connection is treated as dead and closed (frees the rate-limiter slot).
         let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
         ping_interval.tick().await; // skip the immediate first tick
+        // Eviction future: resolves when a new connection from the same device
+        // registers itself in connected_clients, signalling this stale connection
+        // to close. If no eviction signal was registered, pending() never resolves.
+        let evict_fut = async {
+            match evict_rx_opt {
+                Some(rx) => { let _ = rx.await; }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(evict_fut);
         loop {
             tokio::select! {
                 result = agent_to_ws_rx.recv() => { match result {
@@ -2211,6 +2247,14 @@ where
                     debug!("Ping send failed (client disconnected): {}", e);
                     break;
                 }
+            }
+            _ = &mut evict_fut => {
+                // A new connection from the same device has taken over. Close this
+                // stale connection cleanly so the device receives only one copy of
+                // each agent message going forward.
+                info!("🔁 Closing stale connection — same device reconnected ({})", device_client_id);
+                let _ = ws_sender.send(Message::Close(None)).await;
+                break;
             }
             } // end select!
         }
