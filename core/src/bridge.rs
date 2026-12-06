@@ -2234,13 +2234,21 @@ where
     // Abort forwarding tasks - agent process stays alive
     ws_to_agent.abort();
     agent_to_ws.abort();
-    
+
+    // Await the agent→WS task so its broadcast::Receiver is dropped before we
+    // return. Without this, the receiver stays alive until the runtime processes
+    // the cancellation — opening a window where a reconnecting client calls
+    // get_or_spawn() → subscribe() while the stale receiver is still live.
+    // That gives 2 receivers on the same broadcast channel, causing every agent
+    // message to be forwarded twice (duplicate responses on iOS).
+    let _ = agent_to_ws.await;
+
     // Mark agent as disconnected in pool (don't kill it)
     {
         let mut pool = pool.write().await;
         pool.mark_disconnected(&token);
     }
-    
+
     Ok(())
 }
 

@@ -794,6 +794,66 @@ mod tests {
         pool.shutdown_all().await;
     }
 
+    // ── broadcast receiver deduplication (regression for duplicate messages) ─────
+    //
+    // When a client disconnects and reconnects, the bridge calls:
+    //   agent_to_ws.abort();
+    //   let _ = agent_to_ws.await;   ← the fix
+    //   pool.mark_disconnected(token);
+    //
+    // Without the `await`, the aborted task's broadcast::Receiver isn't dropped
+    // before the reconnecting client calls get_or_spawn() → subscribe(), leaving
+    // 2 live receivers on the channel.  Every agent message is then forwarded
+    // twice — duplicated responses on iOS.
+    //
+    // This test reproduces the exact sequence to prove that:
+    //   1. abort + await leaves exactly 1 receiver after reconnect.
+    //   2. A broadcast message is received exactly once.
+    #[tokio::test]
+    async fn reconnect_does_not_duplicate_broadcast_messages() {
+        let mut pool = AgentPool::new(test_config());
+
+        // ── first "connection": get a subscriber ──────────────────────────────
+        let (_, rx1, _, _, _, _, _) = pool.get_or_spawn("tok", "cat").await.unwrap();
+
+        // Simulate Task 2 (agent_to_ws in bridge.rs) holding the receiver.
+        let task = tokio::spawn(async move {
+            let mut rx = rx1;
+            loop {
+                match rx.recv().await {
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // ── connection ends: abort AND await (the fix) ────────────────────────
+        task.abort();
+        let _ = task.await; // ensures rx1 is dropped before we continue
+
+        pool.mark_disconnected("tok");
+
+        // ── reconnect: second subscriber ──────────────────────────────────────
+        let (_, mut rx2, _, _, _, _, _) = pool.get_or_spawn("tok", "cat").await.unwrap();
+
+        let tx = pool.agents.get("tok").unwrap().agent_to_ws_tx.clone();
+
+        // Exactly 1 receiver must be active — no stale subscriber from task above.
+        assert_eq!(tx.receiver_count(), 1, "stale receiver from aborted task still alive");
+
+        // Send one message; it must arrive exactly once.
+        tx.send("hello".to_string()).expect("send failed");
+        let msg = rx2.try_recv().expect("message not received");
+        assert_eq!(msg, "hello");
+        // No duplicate.
+        assert!(
+            rx2.try_recv().is_err(),
+            "message received more than once — duplicate broadcast regression"
+        );
+
+        pool.shutdown_all().await;
+    }
+
     #[tokio::test]
     async fn reconnect_clears_disconnected_state() {
         let mut pool = AgentPool::new(test_config());
