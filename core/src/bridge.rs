@@ -1262,6 +1262,13 @@ where
     // Set to true only when reusing an agent with a session/load (resume) — memory already in context.
     let mut initial_memory_injected = false;
 
+    // When a session request is forwarded to the agent (not intercepted), the consumed
+    // message is stored here for Task 1 to inject into the agent pipeline.
+    let mut pending_session_msg: Option<String> = None;
+    // Session capture flag: true when Task 2 must capture the agent's session response
+    // and update the pool cache. Set for fresh connections and forwarded session requests.
+    let mut needs_session_capture_flag = false;
+
     // If reconnecting and we have a cached initialize response, intercept the
     // client's `initialize` request and reply with the cached response.
     // This prevents the agent from being re-initialized and losing its state.
@@ -1282,20 +1289,30 @@ where
             debug!("No cached initialize response, first connection will capture it");
         }
 
-        // Also intercept session requests (session/new or session/load) to reuse the same session ID
+        // Try to intercept session requests — only intercepts session/load with the
+        // same session ID (reconnect). Forwards session/new and session/load with a
+        // different ID to the agent (thread switch / new thread).
         if let Some(ref cached) = cached_session {
-            debug!("🔄 Intercepting session request for session resumption");
-            let (session_handled, reuse_was_new_session) = handle_create_session_intercept(
-                &mut ws_receiver, &mut ws_sender, cached, &slash_commands
+            let cached_sid = extract_session_id_from_response(cached);
+            debug!("🔄 Checking session request for resumption (cached_session={:?})", cached_sid);
+            let (session_handled, _was_new, forwarded_msg) = handle_create_session_intercept(
+                &mut ws_receiver, &mut ws_sender, cached, &slash_commands,
+                cached_sid.as_deref(),
             ).await;
             if session_handled {
-                debug!("✅ Session request intercepted, reusing existing session (was_new={})", reuse_was_new_session);
+                debug!("✅ Session request intercepted — same session resumed");
+                // Memory is already in the agent's context for the same session.
+                initial_memory_injected = true;
+            } else if let Some(msg) = forwarded_msg {
+                debug!("🔀 Session request forwarded to agent — new/different session");
+                pending_session_msg = Some(msg);
+                // New or different session — memory needs injection on first prompt.
+                initial_memory_injected = false;
+                // Task 2 must capture the agent's response to update the cache.
+                needs_session_capture_flag = true;
             } else {
                 warn!("⚠️  Next message was not a session request, proceeding normally");
             }
-            // Re-inject memory when the client explicitly reset (session/new).
-            // Skip re-injection on session/load (resume) — memory is already in context.
-            initial_memory_injected = !reuse_was_new_session;
         } else {
             debug!("No cached session response, first connection will capture it");
         }
@@ -1347,6 +1364,9 @@ where
     // For a fresh connection, we need to capture the initialize response
     // from the agent so we can cache it for future reconnections.
     let needs_init_capture = !was_reused;
+    // Session capture is needed for fresh connections AND for reused connections
+    // where the session request was forwarded to the agent (thread switch / new thread).
+    let needs_session_capture = needs_init_capture || needs_session_capture_flag;
     let token_for_capture = token.clone();
     let pool_for_capture = Arc::clone(&pool);
 
@@ -1396,7 +1416,10 @@ where
     // Task 1: WebSocket → Agent (via channel)
     // pending_first_msg holds the pre-read first message (the `initialize` request)
     // when it was not consumed by handle_initialize_intercept above.
+    // pending_session_msg holds a session request that was consumed by
+    // handle_create_session_intercept but NOT intercepted (thread switch / new thread).
     let pending_for_task1 = pending_first_msg;
+    let pending_session_for_task1 = pending_session_msg;
     let ws_to_agent_tx_clone = ws_to_agent_tx.clone();
     let token_for_echo = token.clone(); // used to look up broadcast tx on-demand
     let device_client_id_for_task1 = device_client_id.clone();
@@ -1425,6 +1448,34 @@ where
             debug!("📥 Injecting pre-read first message ({} bytes) into agent pipeline", pending_text.len());
             if ws_to_agent_tx_clone.send(pending_text).await.is_err() {
                 error!("Failed to forward pre-read first message to agent channel");
+                return;
+            }
+        }
+
+        // Forward a session request that was consumed by session intercept but NOT
+        // intercepted (thread switch via session/load with different ID, or session/new).
+        if let Some(mut pending_text) = pending_session_for_task1 {
+            debug!("📥 Injecting forwarded session request ({} bytes) into agent pipeline", pending_text.len());
+            // Track the request ID so Task 2 can identify the session response.
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pending_text) {
+                let method = v.get("method").and_then(|m| m.as_str());
+                if let Some(id) = v.get("id") {
+                    debug!("📋 Tracking forwarded session request id={}", id);
+                    if let Ok(mut guard) = pending_session_req_id_writer.lock() {
+                        *guard = Some(id.clone());
+                    }
+                }
+                // Inject aptove-diagnostics MCP server for session/new requests.
+                if method == Some("session/new") {
+                    let mcp_dir = config_dir_for_task1
+                        .as_deref()
+                        .unwrap_or_else(|| std::path::Path::new(".aptove"));
+                    pending_text = inject_aptove_mcp(&pending_text, mcp_dir);
+                    debug!("🔧 Injected aptove-diagnostics MCP server into forwarded session/new");
+                }
+            }
+            if ws_to_agent_tx_clone.send(pending_text).await.is_err() {
+                error!("Failed to forward session request to agent channel");
                 return;
             }
         }
@@ -2018,12 +2069,14 @@ where
                         }
                     }
                     
-                    // On first connection, capture the createSession response.
+                    // Capture the createSession response — needed for fresh connections
+                    // AND for reused connections where a session request was forwarded
+                    // to the agent (thread switch / new thread).
                     // First try matching by response shape (result.sessionId), then
                     // fall back to matching the response ID against the tracked
                     // session/new request ID — this handles agents (e.g. Goose)
                     // whose session response doesn't include a sessionId field.
-                    if needs_init_capture && !session_captured {
+                    if needs_session_capture && !session_captured {
                         let is_session_resp = if is_create_session_response(&line) {
                             true
                         } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -2423,16 +2476,25 @@ fn build_available_commands_notification(
     .unwrap_or_default()
 }
 
-/// Intercept the client's `createSession` request and reply with a cached response.
-/// Returns (intercepted, was_new_session):
-///   intercepted      = true if a session request was handled
-///   was_new_session  = true if the client sent session/new (reset), false for session/load (resume)
+/// Intercept the client's session request and reply with a cached response when
+/// the client is reconnecting to the **same** session (session resumption).
+///
+/// Multi-session aware: only intercepts `session/load` / `session/resume` when the
+/// requested session ID matches the cached one. `session/new` and requests for a
+/// different session ID are **not** intercepted — the consumed message is returned
+/// so the caller can forward it to the agent.
+///
+/// Returns (intercepted, was_new_session, forwarded_msg):
+///   intercepted    = true if the request was answered from cache
+///   was_new_session = true if the client sent session/new
+///   forwarded_msg  = the raw message text when NOT intercepted (needs forwarding to agent)
 async fn handle_create_session_intercept<S>(
     ws_receiver: &mut futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
     ws_sender: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     cached_response: &str,
     slash_commands: &[SlashCommandConfig],
-) -> (bool, bool)
+    cached_session_id: Option<&str>,
+) -> (bool, bool, Option<String>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2441,9 +2503,10 @@ where
     //   Client → session/new (request) OR session/load (request for reconnection)
     // We need to skip any notifications before finding the session request.
     let mut request: serde_json::Value;
+    let raw_msg: String;
     let max_skip = 5; // safety limit to avoid infinite loop
     let mut skipped = 0;
-    
+
     loop {
         let msg = match tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -2452,18 +2515,19 @@ where
             Ok(Some(Ok(msg))) if msg.is_text() || msg.is_binary() => {
                 String::from_utf8_lossy(&msg.into_data()).to_string()
             }
-            _ => return (false, false),
+            _ => return (false, false, None),
         };
 
         request = match serde_json::from_str(&msg) {
             Ok(v) => v,
-            Err(_) => return (false, false),
+            Err(_) => return (false, false, None),
         };
 
         let method = request.get("method").and_then(|m| m.as_str());
 
         // Accept session/new (new session), session/load (V1 resume), session/resume (V2 resume)
         if method == Some("session/new") || method == Some("session/load") || method == Some("session/resume") {
+            raw_msg = msg;
             break; // found it
         }
 
@@ -2473,7 +2537,7 @@ where
             skipped += 1;
             if skipped >= max_skip {
                 warn!("⚠️  Too many notifications before session request, giving up");
-                return (false, false);
+                return (false, false, None);
             }
             continue;
         }
@@ -2499,12 +2563,12 @@ where
                 let resp_str = serde_json::to_string(&init_response).unwrap_or_default();
                 if let Err(e) = ws_sender.send(Message::Text(resp_str.into())).await {
                     error!("Failed to send synthetic initialize response: {}", e);
-                    return (false, false);
+                    return (false, false, None);
                 }
                 skipped += 1;
                 if skipped >= max_skip {
                     warn!("⚠️  Too many messages before session request, giving up");
-                    return (false, false);
+                    return (false, false, None);
                 }
                 continue;
             }
@@ -2513,7 +2577,7 @@ where
         // It's some other request, not a session request — can't intercept
         warn!("⚠️  Message is not session/new or session/load (method={:?}, has_id={}), cannot intercept",
             method, request.get("id").is_some());
-        return (false, false);
+        return (false, false, None);
     }
 
     let method_str = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -2522,17 +2586,41 @@ where
     // Extract the request ID so we can match it in the response
     let request_id = match request.get("id") {
         Some(id) => id.clone(),
-        None => return (false, false),
+        None => return (false, false, None),
     };
 
-    debug!("🔄 Intercepting {} request (id={})", method_str, request_id);
+    // Multi-session check: only intercept when the requested session matches the cached one.
+    // session/new always goes to the agent (new thread). session/load and session/resume
+    // are only intercepted when the session ID matches (reconnect to same session).
+    if was_new {
+        debug!("🔀 session/new on reused agent — forwarding to agent for new thread (id={})", request_id);
+        return (false, true, Some(raw_msg));
+    }
+
+    // For session/load and session/resume, compare session IDs
+    let requested_sid = request.pointer("/params/sessionId")
+        .and_then(|s| s.as_str());
+
+    let session_matches = match (requested_sid, cached_session_id) {
+        (Some(req), Some(cached)) => req == cached,
+        _ => false, // can't compare → don't intercept
+    };
+
+    if !session_matches {
+        debug!("🔀 {} with different session (requested={:?}, cached={:?}) — forwarding to agent (id={})",
+            method_str, requested_sid, cached_session_id, request_id);
+        return (false, false, Some(raw_msg));
+    }
+
+    // Session IDs match — this is a reconnect to the same session. Intercept.
+    debug!("🔄 Intercepting {} request — same session {:?} (id={})", method_str, cached_session_id, request_id);
 
     // Parse the cached response and replace its "id" with the new request's "id"
     let mut cached: serde_json::Value = match serde_json::from_str(cached_response) {
         Ok(v) => v,
         Err(e) => {
             error!("Failed to parse cached session response: {}", e);
-            return (false, false);
+            return (false, false, None);
         }
     };
 
@@ -2544,7 +2632,7 @@ where
 
     if let Err(e) = ws_sender.send(Message::Text(response_str.into())).await {
         error!("Failed to send cached session response: {}", e);
-        return (false, false);
+        return (false, false, None);
     }
 
     // Inject available_commands_update so clients get the command picker
@@ -2557,7 +2645,7 @@ where
         }
     }
 
-    (true, was_new)
+    (true, false, None)
 }
 
 /// Intercept the client's `initialize` request and reply with a cached response.
