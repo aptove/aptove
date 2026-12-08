@@ -1317,10 +1317,14 @@ where
             debug!("No cached session response, first connection will capture it");
         }
 
-        // Replay buffered messages after session is fully re-established so the
-        // client has a valid session context to process them.
+        // Replay buffered messages only when the same session was resumed (intercepted).
+        // When the session was forwarded (thread switch / new thread), the buffer contains
+        // messages from the OLD session — replaying them would route them into the wrong
+        // thread's conversation on the client side.
         let total = buffered.len();
-        if total > 0 {
+        if needs_session_capture_flag && total > 0 {
+            debug!("Skipping {} buffered message(s) — session was forwarded (thread switch)", total);
+        } else if total > 0 {
             debug!("Replaying {} buffered message(s) after session resume", total);
             for (i, msg) in buffered.into_iter().enumerate() {
                 debug!("Buffered [{}/{}] ({}B){}", i + 1, total, msg.len(), crate::file_log_layer::content_suffix(&msg, 200));
@@ -1332,13 +1336,15 @@ where
 
         // Signal iOS that buffer replay is complete so it can finalise any
         // pending sendMessage() response that was interrupted by a background disconnect.
+        // Always sent (even with count=0) so the client knows the reconnect is complete.
+        let replay_count = if needs_session_capture_flag { 0 } else { total };
         if was_reused {
             let notif = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "bridge/bufferReplayComplete",
-                "params": { "count": total, "bridgeAgentId": bridge_agent_id }
+                "params": { "count": replay_count, "bridgeAgentId": bridge_agent_id }
             });
-            debug!("Sending bridge/bufferReplayComplete (count={})", total);
+            debug!("Sending bridge/bufferReplayComplete (count={})", replay_count);
             if let Err(e) = ws_sender.send(Message::Text(serde_json::to_string(&notif).unwrap_or_default().into())).await {
                 error!("Failed to send bufferReplayComplete: {}", e);
             }
@@ -3461,6 +3467,103 @@ mod memory_consolidation_tests {
     #[test]
     fn accepts_equal_or_larger() {
         assert!(should_write_consolidated_memory(1500, 1000));
+    }
+}
+
+#[cfg(test)]
+mod session_helpers_tests {
+    use super::*;
+
+    // ── extract_session_id_from_response ──────────────────────────────
+
+    #[test]
+    fn extracts_session_id_from_valid_response() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-abc-123"}}"#;
+        assert_eq!(
+            extract_session_id_from_response(resp),
+            Some("ses-abc-123".to_string())
+        );
+    }
+
+    #[test]
+    fn returns_none_for_missing_session_id() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"models":[]}}"#;
+        assert_eq!(extract_session_id_from_response(resp), None);
+    }
+
+    #[test]
+    fn returns_none_for_error_response() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}"#;
+        assert_eq!(extract_session_id_from_response(resp), None);
+    }
+
+    #[test]
+    fn returns_none_for_invalid_json() {
+        assert_eq!(extract_session_id_from_response("not json"), None);
+    }
+
+    #[test]
+    fn returns_none_for_numeric_session_id() {
+        // sessionId must be a string
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":12345}}"#;
+        assert_eq!(extract_session_id_from_response(resp), None);
+    }
+
+    // ── is_create_session_response ────────────────────────────────────
+
+    #[test]
+    fn recognizes_session_response_with_session_id() {
+        let resp = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses-xyz"}}"#;
+        assert!(is_create_session_response(resp));
+    }
+
+    #[test]
+    fn rejects_response_without_session_id() {
+        let resp = r#"{"jsonrpc":"2.0","id":2,"result":{"models":[]}}"#;
+        assert!(!is_create_session_response(resp));
+    }
+
+    #[test]
+    fn rejects_error_as_session_response() {
+        let resp = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"fail"}}"#;
+        assert!(!is_create_session_response(resp));
+    }
+
+    #[test]
+    fn rejects_notification_as_session_response() {
+        let resp = r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#;
+        assert!(!is_create_session_response(resp));
+    }
+
+    #[test]
+    fn rejects_invalid_json_as_session_response() {
+        assert!(!is_create_session_response("garbage"));
+    }
+
+    // ── is_initialize_response ────────────────────────────────────────
+
+    #[test]
+    fn recognizes_acp_initialize_response() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"test","version":"1.0"}}}"#;
+        assert!(is_initialize_response(resp));
+    }
+
+    #[test]
+    fn recognizes_mcp_initialize_response() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{},"serverInfo":{"name":"test"}}}"#;
+        assert!(is_initialize_response(resp));
+    }
+
+    #[test]
+    fn rejects_session_response_as_initialize() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses-abc"}}"#;
+        assert!(!is_initialize_response(resp));
+    }
+
+    #[test]
+    fn rejects_error_as_initialize() {
+        let resp = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"fail"}}"#;
+        assert!(!is_initialize_response(resp));
     }
 }
 
