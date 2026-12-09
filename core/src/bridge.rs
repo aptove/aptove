@@ -1910,7 +1910,7 @@ where
                                             .and_then(|s| s.as_str())
                                             .or_else(|| v.pointer("/params/sessionId/value").and_then(|s| s.as_str()))
                                             .unwrap_or("unknown");
-                                        debug!("🔄 Returning synthetic error for session/load on fresh agent (id={}, session={})", req_id, session_id);
+                                        info!("🔄 Session not found on fresh agent — client will create new session with conversation context (id={}, session={})", req_id, session_id);
                                         let error_response = serde_json::json!({
                                             "jsonrpc": "2.0",
                                             "id": req_id,
