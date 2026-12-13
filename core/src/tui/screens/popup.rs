@@ -6,6 +6,7 @@ use ratatui::{
     Frame,
 };
 
+use crate::tui::text_input::TextInput;
 use crate::tui::widgets::qr_popup::{centered_rect, copy_btn_at, parse_pairing_fields, render_qr_popup};
 use crate::tui::screens::wizard::render_form_dynamic;
 
@@ -17,9 +18,9 @@ pub enum PushPopupStep {
     /// `selected` = highlighted row; `active` = currently configured mode (0/1/2).
     Menu { selected: usize, active: usize },
     /// Aptove form: fields = [client_id, client_secret].
-    AptoveForm { fields: [String; 2], field_idx: usize, error: Option<String> },
+    AptoveForm { fields: [TextInput; 2], field_idx: usize, error: Option<String> },
     /// Self-managed form: fields = [token_url, push_url, client_id, client_secret].
-    SelfManagedForm { fields: [String; 4], field_idx: usize, error: Option<String> },
+    SelfManagedForm { fields: [TextInput; 4], field_idx: usize, error: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,7 +175,7 @@ fn render_push_menu(frame: &mut Frame, selected: usize, active: usize) {
     );
 }
 
-fn render_aptove_form(frame: &mut Frame, fields: &[String; 2], field_idx: usize, error: Option<&str>) {
+fn render_aptove_form(frame: &mut Frame, fields: &[TextInput; 2], field_idx: usize, error: Option<&str>) {
     let area = centered_rect(68, 62, frame.area());
     frame.render_widget(Clear, area);
 
@@ -207,7 +208,7 @@ fn render_aptove_form(frame: &mut Frame, fields: &[String; 2], field_idx: usize,
     );
 }
 
-fn render_self_managed_form(frame: &mut Frame, fields: &[String; 4], field_idx: usize, error: Option<&str>) {
+fn render_self_managed_form(frame: &mut Frame, fields: &[TextInput; 4], field_idx: usize, error: Option<&str>) {
     let area = centered_rect(72, 72, frame.area());
     frame.render_widget(Clear, area);
 

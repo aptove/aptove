@@ -33,7 +33,7 @@ pub fn render_running(
     logs: &[LogRecord],
     log_scroll: usize,
     log_highlight: Option<(u16, u16)>,
-    input: &str,
+    input: &crate::tui::text_input::TextInput,
     version: &str,
     autocomplete: Option<&AutocompleteState<'_>>,
 ) {

@@ -26,10 +26,13 @@ use crate::tui::{
         running::{render_running, RunningState},
         wizard::{
             compute_transport_statuses, render_wizard, wizard_backspace,
-            wizard_move_down, wizard_move_up, wizard_next_field, wizard_type_char,
+            wizard_delete, wizard_end, wizard_home, wizard_move_cursor_left,
+            wizard_move_cursor_right, wizard_move_down, wizard_move_up,
+            wizard_next_field, wizard_type_char,
             wizard_url_at, WizardState, WizardStep,
         },
     },
+    text_input::TextInput,
     widgets::{
         input_bar::{AcEntry, AutocompleteState},
         status_bar::PushStatus,
@@ -81,7 +84,7 @@ pub struct App {
     auto_scroll: bool,
 
     // Input bar.
-    input: String,
+    input: TextInput,
     // Autocomplete: indices into COMMANDS that match the current input prefix.
     ac_matches: Vec<usize>,
     ac_idx: usize,
@@ -251,7 +254,7 @@ impl App {
             logs: Vec::new(),
             log_scroll: 0,
             auto_scroll: true,
-            input: String::new(),
+            input: TextInput::default(),
             ac_matches: Vec::new(),
             ac_idx: 0,
             selected_transport,
@@ -598,8 +601,13 @@ impl App {
             KeyCode::Esc => self.handle_wizard_escape().await,
             KeyCode::Up => wizard_move_up(wizard),
             KeyCode::Down => wizard_move_down(wizard),
+            KeyCode::Left => wizard_move_cursor_left(wizard),
+            KeyCode::Right => wizard_move_cursor_right(wizard),
+            KeyCode::Home => wizard_home(wizard),
+            KeyCode::End => wizard_end(wizard),
             KeyCode::Tab => wizard_next_field(wizard),
             KeyCode::Backspace => wizard_backspace(wizard),
+            KeyCode::Delete => wizard_delete(wizard),
             KeyCode::Char(c) => wizard_type_char(wizard, c),
             KeyCode::Enter => self.handle_wizard_enter().await,
             _ => {}
@@ -672,7 +680,7 @@ impl App {
                 // Back to agent configuration, pre-filling the current command.
                 let current = self.config.agent_command.clone().unwrap_or_default();
                 if let Some(ref mut w) = self.wizard {
-                    w.step = WizardStep::ConfigureAgent { input: current };
+                    w.step = WizardStep::ConfigureAgent { input: TextInput::new(current) };
                 }
             }
             _ if cancelable => {
@@ -691,8 +699,7 @@ impl App {
         match step {
             Some(WizardStep::ConfigureAgent { ref input }) => {
                 if input.is_empty() { return; }
-                let cmd = input.clone();
-                self.config.agent_command = Some(cmd);
+                self.config.agent_command = Some(input.value.clone());
                 let _ = self.config.save();
                 self.advance_wizard_after_agent().await;
             }
@@ -717,7 +724,7 @@ impl App {
                     }
                 } else {
                     // Validate non-empty fields.
-                    let field_values = fields.clone();
+                    let field_values: Vec<String> = fields.iter().map(|f| f.value.clone()).collect();
                     let has_empty = field_values.iter().any(|f| f.is_empty());
                     if has_empty {
                         if let Some(ref mut w) = self.wizard {
@@ -755,10 +762,10 @@ impl App {
                     }
                 } else {
                     // Submit push config.
-                    let token_url     = fields[0].clone();
-                    let push_url      = fields[1].clone();
-                    let client_id     = fields[2].clone();
-                    let client_secret = fields[3].clone();
+                    let token_url     = fields[0].value.clone();
+                    let push_url      = fields[1].value.clone();
+                    let client_id     = fields[2].value.clone();
+                    let client_secret = fields[3].value.clone();
 
                     if client_id.is_empty() || client_secret.is_empty() {
                         if let Some(ref mut w) = self.wizard {
@@ -827,8 +834,8 @@ impl App {
                         }
                     }
                 } else {
-                    let client_id     = fields[0].clone();
-                    let client_secret = fields[1].clone();
+                    let client_id     = fields[0].value.clone();
+                    let client_secret = fields[1].value.clone();
                     if client_id.is_empty() || client_secret.is_empty() {
                         if let Some(ref mut w) = self.wizard {
                             if let WizardStep::PushWizardAptoveForm { ref mut error, .. } = w.step {
@@ -863,10 +870,10 @@ impl App {
                         }
                     }
                 } else {
-                    let token_url     = fields[0].clone();
-                    let push_url      = fields[1].clone();
-                    let client_id     = fields[2].clone();
-                    let client_secret = fields[3].clone();
+                    let token_url     = fields[0].value.clone();
+                    let push_url      = fields[1].value.clone();
+                    let client_id     = fields[2].value.clone();
+                    let client_secret = fields[3].value.clone();
                     if client_id.is_empty() || client_secret.is_empty() {
                         if let Some(ref mut w) = self.wizard {
                             if let WizardStep::PushWizardSelfManagedForm { ref mut error, .. } = w.step {
@@ -1005,7 +1012,7 @@ impl App {
                 // Plugin transport — open the wizard form if it has fields.
                 if let Some(plugin) = transport::get(other) {
                     if let Some(fields) = plugin.wizard_fields() {
-                        let defaults: Vec<String> = fields.iter().map(|f| f.default_value.to_string()).collect();
+                        let defaults: Vec<TextInput> = fields.iter().map(|f| TextInput::new(f.default_value.to_string())).collect();
                         if let Some(ref mut w) = self.wizard {
                             w.step = WizardStep::PluginSetup {
                                 transport_name: other.to_string(),
@@ -1148,7 +1155,7 @@ impl App {
                 // Revert to plugin form with error.
                 if let Some(plugin) = transport::get(transport_name.as_str()) {
                     if let Some(fields) = plugin.wizard_fields() {
-                        let defaults: Vec<String> = fields.iter().map(|f| f.default_value.to_string()).collect();
+                        let defaults: Vec<TextInput> = fields.iter().map(|f| TextInput::new(f.default_value.to_string())).collect();
                         if let Some(ref mut w) = self.wizard {
                             w.step = WizardStep::PluginSetup {
                                 transport_name,
@@ -1392,7 +1399,7 @@ impl App {
             // Tab: accept the selected suggestion (complete input, don't submit).
             KeyCode::Tab if ac_open => {
                 let cmd = COMMANDS[self.ac_matches[self.ac_idx]].0.to_string();
-                self.input = cmd;
+                self.input = TextInput::new(cmd);
                 self.update_autocomplete();
             }
 
@@ -1401,7 +1408,7 @@ impl App {
                 let cmd = if ac_open {
                     COMMANDS[self.ac_matches[self.ac_idx]].0.to_string()
                 } else {
-                    self.input.trim().to_string()
+                    self.input.value.trim().to_string()
                 };
                 self.input.clear();
                 self.update_autocomplete();
@@ -1410,8 +1417,18 @@ impl App {
                 }
             }
 
+            KeyCode::Left => { self.input.move_left(); }
+            KeyCode::Right => { self.input.move_right(); }
+            KeyCode::Home => { self.input.home(); }
+            KeyCode::End => { self.input.end(); }
+
             KeyCode::Backspace => {
-                self.input.pop();
+                self.input.backspace();
+                self.update_autocomplete();
+            }
+
+            KeyCode::Delete => {
+                self.input.delete();
                 self.update_autocomplete();
             }
 
@@ -1423,7 +1440,7 @@ impl App {
             }
 
             KeyCode::Char(c) => {
-                self.input.push(c);
+                self.input.insert_char(c);
                 self.update_autocomplete();
             }
 
@@ -1450,11 +1467,11 @@ impl App {
         self.ac_matches.clear();
         self.ac_idx = 0;
 
-        if !self.input.starts_with('/') {
+        if !self.input.value.starts_with('/') {
             return;
         }
 
-        let prefix = self.input.as_str();
+        let prefix = self.input.value.as_str();
         for (i, &(cmd, _)) in COMMANDS.iter().enumerate() {
             if cmd.starts_with(prefix) {
                 self.ac_matches.push(i);
@@ -1544,7 +1561,7 @@ impl App {
                 // the pairing URL is unchanged so paired clients reconnect on their own.
                 self.agent_only_restart = true;
                 self.wizard = Some(WizardState {
-                    step: WizardStep::ConfigureAgent { input: current },
+                    step: WizardStep::ConfigureAgent { input: TextInput::new(current) },
                     reconnect_mode: false,
                     cancelable: true,
                     came_through_push_menu: false,
@@ -1765,8 +1782,8 @@ impl App {
                     1 => {
                         // Aptove — pre-populate from aptove_push_relay if present
                         let (cid, csec) = match &self.config.aptove_push_relay {
-                            Some(pr) => (pr.client_id.clone(), pr.client_secret.clone()),
-                            None => (String::new(), String::new()),
+                            Some(pr) => (TextInput::new(pr.client_id.clone()), TextInput::new(pr.client_secret.clone())),
+                            None => (TextInput::default(), TextInput::default()),
                         };
                         self.popup = Some(PopupKind::PushConfig {
                             step: PushPopupStep::AptoveForm { fields: [cid, csec], field_idx: 0, error: None },
@@ -1776,8 +1793,8 @@ impl App {
                         // Self Managed — pre-populate from custom_push_relay if present.
                         // Field order: [token_url, push_url, client_id, client_secret] matching label order.
                         let (tu, pu, cid, csec) = match &self.config.custom_push_relay {
-                            Some(pr) => (pr.token_url.clone(), pr.url.clone(), pr.client_id.clone(), pr.client_secret.clone()),
-                            None => (String::new(), String::new(), String::new(), String::new()),
+                            Some(pr) => (TextInput::new(pr.token_url.clone()), TextInput::new(pr.url.clone()), TextInput::new(pr.client_id.clone()), TextInput::new(pr.client_secret.clone())),
+                            None => (TextInput::default(), TextInput::default(), TextInput::default(), TextInput::default()),
                         };
                         self.popup = Some(PopupKind::PushConfig {
                             step: PushPopupStep::SelfManagedForm { fields: [tu, pu, cid, csec], field_idx: 0, error: None },
@@ -1790,13 +1807,43 @@ impl App {
 
             PushPopupStep::AptoveForm { mut fields, field_idx, .. } => match key.code {
                 KeyCode::Char(c) => {
-                    fields[field_idx].push(c);
+                    fields[field_idx].insert_char(c);
                     self.popup = Some(PopupKind::PushConfig {
                         step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
                     });
                 }
                 KeyCode::Backspace => {
-                    fields[field_idx].pop();
+                    fields[field_idx].backspace();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Delete => {
+                    fields[field_idx].delete();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Left => {
+                    fields[field_idx].move_left();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Right => {
+                    fields[field_idx].move_right();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Home => {
+                    fields[field_idx].home();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::End => {
+                    fields[field_idx].end();
                     self.popup = Some(PopupKind::PushConfig {
                         step: PushPopupStep::AptoveForm { fields, field_idx, error: None },
                     });
@@ -1817,8 +1864,8 @@ impl App {
                             step: PushPopupStep::AptoveForm { fields, field_idx: field_idx + 1, error: None },
                         });
                     } else {
-                        let client_id = fields[0].trim().to_string();
-                        let client_secret = fields[1].trim().to_string();
+                        let client_id = fields[0].value.trim().to_string();
+                        let client_secret = fields[1].value.trim().to_string();
                         if client_id.is_empty() || client_secret.is_empty() {
                             self.popup = Some(PopupKind::PushConfig {
                                 step: PushPopupStep::AptoveForm {
@@ -1856,13 +1903,43 @@ impl App {
 
             PushPopupStep::SelfManagedForm { mut fields, field_idx, .. } => match key.code {
                 KeyCode::Char(c) => {
-                    fields[field_idx].push(c);
+                    fields[field_idx].insert_char(c);
                     self.popup = Some(PopupKind::PushConfig {
                         step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
                     });
                 }
                 KeyCode::Backspace => {
-                    fields[field_idx].pop();
+                    fields[field_idx].backspace();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Delete => {
+                    fields[field_idx].delete();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Left => {
+                    fields[field_idx].move_left();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Right => {
+                    fields[field_idx].move_right();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::Home => {
+                    fields[field_idx].home();
+                    self.popup = Some(PopupKind::PushConfig {
+                        step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
+                    });
+                }
+                KeyCode::End => {
+                    fields[field_idx].end();
                     self.popup = Some(PopupKind::PushConfig {
                         step: PushPopupStep::SelfManagedForm { fields, field_idx, error: None },
                     });
@@ -1883,10 +1960,10 @@ impl App {
                             step: PushPopupStep::SelfManagedForm { fields, field_idx: field_idx + 1, error: None },
                         });
                     } else {
-                        let token_url = fields[0].trim().to_string();
-                        let push_url  = fields[1].trim().to_string();
-                        let client_id = fields[2].trim().to_string();
-                        let client_secret = fields[3].trim().to_string();
+                        let token_url = fields[0].value.trim().to_string();
+                        let push_url  = fields[1].value.trim().to_string();
+                        let client_id = fields[2].value.trim().to_string();
+                        let client_secret = fields[3].value.trim().to_string();
                         if push_url.is_empty() || token_url.is_empty() || client_id.is_empty() || client_secret.is_empty() {
                             self.popup = Some(PopupKind::PushConfig {
                                 step: PushPopupStep::SelfManagedForm {

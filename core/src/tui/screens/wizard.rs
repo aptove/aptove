@@ -13,12 +13,13 @@ use crate::tui::screens::popup::{PUSH_REGISTER_URL, PUSH_SERVICE_DOCS_URL, PUSH_
 use crate::common_config::CommonConfig;
 use crate::tailscale::{is_tailscale_available, is_tailscale_installed};
 use crate::transport;
+use crate::tui::text_input::TextInput;
 
 /// All possible wizard steps.
 #[derive(Debug, Clone)]
 pub enum WizardStep {
     /// Agent command text input + docs link.
-    ConfigureAgent { input: String },
+    ConfigureAgent { input: TextInput },
     /// Pick which transport to use.
     TransportPick {
         selected: usize,
@@ -31,7 +32,7 @@ pub enum WizardStep {
     /// returns `Some(_)`.
     PluginSetup {
         transport_name: String,
-        fields: Vec<String>,
+        fields: Vec<TextInput>,
         field_idx: usize,
         error: Option<String>,
     },
@@ -39,7 +40,7 @@ pub enum WizardStep {
     PluginLoading { transport_name: String },
     /// Push notification setup form (optional).
     PushSetup {
-        fields: [String; 4], // token_url, push_url, client_id, client_secret
+        fields: [TextInput; 4], // token_url, push_url, client_id, client_secret
         field_idx: usize,
         error: Option<String>,
     },
@@ -47,14 +48,14 @@ pub enum WizardStep {
     PushWizardMenu { selected: usize },
     /// Aptove push credentials form in the first-run wizard: fields = [client_id, client_secret].
     PushWizardAptoveForm {
-        fields: [String; 2],
+        fields: [TextInput; 2],
         field_idx: usize,
         error: Option<String>,
     },
     /// Self-managed push credentials form in the first-run wizard:
     /// fields = [token_url, push_url, client_id, client_secret].
     PushWizardSelfManagedForm {
-        fields: [String; 4],
+        fields: [TextInput; 4],
         field_idx: usize,
         error: Option<String>,
     },
@@ -81,7 +82,7 @@ impl WizardState {
     pub fn compute(config: &CommonConfig) -> Option<Self> {
         if config.agent_command.is_none() {
             return Some(Self {
-                step: WizardStep::ConfigureAgent { input: String::new() },
+                step: WizardStep::ConfigureAgent { input: TextInput::default() },
                 reconnect_mode: false,
                 cancelable: false,
                 came_through_push_menu: false,
@@ -109,7 +110,7 @@ impl WizardState {
         if let Some(plugin) = transport::get(enabled_name) {
             if !plugin.is_configured(config) {
                 if let Some(fields) = plugin.wizard_fields() {
-                    let defaults: Vec<String> = fields.iter().map(|f| f.default_value.to_string()).collect();
+                    let defaults: Vec<TextInput> = fields.iter().map(|f| TextInput::new(f.default_value.to_string())).collect();
                     return Some(Self {
                         step: WizardStep::PluginSetup {
                             transport_name: enabled_name.to_string(),
@@ -194,40 +195,56 @@ pub fn compute_transport_statuses(
 // ── Input helpers ─────────────────────────────────────────────────────────────
 
 pub fn wizard_type_char(state: &mut WizardState, c: char) {
-    match &mut state.step {
-        WizardStep::ConfigureAgent { input } => input.push(c),
-        WizardStep::PluginSetup { fields, field_idx, .. } => {
-            fields[*field_idx].push(c);
-        }
-        WizardStep::PushSetup { fields, field_idx, .. } => {
-            fields[*field_idx].push(c);
-        }
-        WizardStep::PushWizardAptoveForm { fields, field_idx, .. } => {
-            fields[*field_idx].push(c);
-        }
-        WizardStep::PushWizardSelfManagedForm { fields, field_idx, .. } => {
-            fields[*field_idx].push(c);
-        }
-        _ => {}
+    if let Some(ti) = active_text_input(state) {
+        ti.insert_char(c);
     }
 }
 
 pub fn wizard_backspace(state: &mut WizardState) {
+    if let Some(ti) = active_text_input(state) {
+        ti.backspace();
+    }
+}
+
+pub fn wizard_delete(state: &mut WizardState) {
+    if let Some(ti) = active_text_input(state) {
+        ti.delete();
+    }
+}
+
+pub fn wizard_move_cursor_left(state: &mut WizardState) {
+    if let Some(ti) = active_text_input(state) {
+        ti.move_left();
+    }
+}
+
+pub fn wizard_move_cursor_right(state: &mut WizardState) {
+    if let Some(ti) = active_text_input(state) {
+        ti.move_right();
+    }
+}
+
+pub fn wizard_home(state: &mut WizardState) {
+    if let Some(ti) = active_text_input(state) {
+        ti.home();
+    }
+}
+
+pub fn wizard_end(state: &mut WizardState) {
+    if let Some(ti) = active_text_input(state) {
+        ti.end();
+    }
+}
+
+/// Return a mutable reference to the currently active text input, if any.
+fn active_text_input(state: &mut WizardState) -> Option<&mut TextInput> {
     match &mut state.step {
-        WizardStep::ConfigureAgent { input } => { input.pop(); }
-        WizardStep::PluginSetup { fields, field_idx, .. } => {
-            fields[*field_idx].pop();
-        }
-        WizardStep::PushSetup { fields, field_idx, .. } => {
-            fields[*field_idx].pop();
-        }
-        WizardStep::PushWizardAptoveForm { fields, field_idx, .. } => {
-            fields[*field_idx].pop();
-        }
-        WizardStep::PushWizardSelfManagedForm { fields, field_idx, .. } => {
-            fields[*field_idx].pop();
-        }
-        _ => {}
+        WizardStep::ConfigureAgent { input } => Some(input),
+        WizardStep::PluginSetup { fields, field_idx, .. } => fields.get_mut(*field_idx),
+        WizardStep::PushSetup { fields, field_idx, .. } => fields.get_mut(*field_idx),
+        WizardStep::PushWizardAptoveForm { fields, field_idx, .. } => fields.get_mut(*field_idx),
+        WizardStep::PushWizardSelfManagedForm { fields, field_idx, .. } => fields.get_mut(*field_idx),
+        _ => None,
     }
 }
 
@@ -368,7 +385,7 @@ pub fn render_wizard(frame: &mut Frame, state: &WizardState) {
 
             // Input field
             frame.render_widget(
-                Paragraph::new(format!("[{}█]", input))
+                Paragraph::new(render_text_input_line("[", input, "]"))
                     .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Rect { y: inner.y + 3, height: 1, ..inner },
             );
@@ -469,14 +486,13 @@ pub fn render_wizard(frame: &mut Frame, state: &WizardState) {
 
         WizardStep::PushSetup { fields, field_idx, error } => {
             let labels = ["Token service URL:", "Push service URL:", "Client ID:", "Client Secret:"];
-            let values: Vec<String> = fields.to_vec();
             let inner = wizard_panel(
                 frame,
                 "Push Notifications (optional)",
                 "\u{2191}/\u{2193} navigate   Enter submit   Esc skip",
                 None,
             );
-            render_form_dynamic(frame, inner, &labels, &values, *field_idx, error.as_deref());
+            render_form_dynamic(frame, inner, &labels, fields.as_slice(), *field_idx, error.as_deref());
         }
 
         WizardStep::KeepAlivePrompt { selected } => {
@@ -606,21 +622,19 @@ pub fn render_wizard(frame: &mut Frame, state: &WizardState) {
                 Rect { y: inner.y + 1, height: 1, ..inner },
             );
             let labels = ["Client ID:", "Client Secret:"];
-            let values: Vec<String> = fields.to_vec();
             let form_area = Rect { y: inner.y + 3, height: inner.height.saturating_sub(3), ..inner };
-            render_form_dynamic(frame, form_area, &labels, &values, *field_idx, error.as_deref());
+            render_form_dynamic(frame, form_area, &labels, fields.as_slice(), *field_idx, error.as_deref());
         }
 
         WizardStep::PushWizardSelfManagedForm { fields, field_idx, error } => {
             let labels = ["Token service URL:", "Push service URL:", "Client ID:", "Client Secret:"];
-            let values: Vec<String> = fields.to_vec();
             let inner = wizard_panel(
                 frame,
                 "Self Managed Push Server",
                 "Tab next field   Enter submit   Esc back",
                 setup_note,
             );
-            render_form_dynamic(frame, inner, &labels, &values, *field_idx, error.as_deref());
+            render_form_dynamic(frame, inner, &labels, fields.as_slice(), *field_idx, error.as_deref());
         }
 
         WizardStep::Done => {
@@ -661,11 +675,36 @@ fn wizard_panel(frame: &mut Frame, title: &str, hint: &str, note: Option<&str>) 
     inner
 }
 
+/// Build a `Line` that renders a `TextInput` with the cursor block at the correct position.
+/// `prefix` and `suffix` are decorations (e.g. `[` and `]`, or `> ` and ``).
+pub(crate) fn render_text_input_line<'a>(prefix: &'a str, ti: &TextInput, suffix: &'a str) -> Line<'a> {
+    let before = ti.before_cursor().to_owned();
+    let after_cursor = ti.from_cursor().to_owned();
+    if let Some(c) = ti.cursor_char() {
+        let rest: String = after_cursor.chars().skip(1).collect();
+        Line::from(vec![
+            Span::raw(prefix.to_owned()),
+            Span::raw(before),
+            Span::styled(c.to_string(), Style::default().fg(Color::Black).bg(Color::White)),
+            Span::raw(rest),
+            Span::raw(suffix.to_owned()),
+        ])
+    } else {
+        // Cursor at end — show block after text.
+        Line::from(vec![
+            Span::raw(prefix.to_owned()),
+            Span::raw(before),
+            Span::styled("\u{2588}", Style::default().fg(Color::White)),
+            Span::raw(suffix.to_owned()),
+        ])
+    }
+}
+
 pub(crate) fn render_form_dynamic(
     frame: &mut Frame,
     area: Rect,
     labels: &[&str],
-    values: &[String],
+    values: &[TextInput],
     active: usize,
     error: Option<&str>,
 ) {
@@ -691,17 +730,23 @@ pub(crate) fn render_form_dynamic(
         };
         frame.render_widget(Paragraph::new(*label).style(label_style), label_area);
 
-        let val = values.get(i).map(|s| s.as_str()).unwrap_or("");
-        let cursor = if i == active { "\u{2588}" } else { "" };
+        let ti = values.get(i);
         let val_style = if i == active {
             Style::default().fg(Color::White)
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        frame.render_widget(
-            Paragraph::new(format!("[{}{}]", val, cursor)).style(val_style),
-            value_area,
-        );
+        let display = if i == active {
+            if let Some(ti) = ti {
+                render_text_input_line("[", ti, "]")
+            } else {
+                Line::from("[█]")
+            }
+        } else {
+            let val = ti.map(|t| t.value.as_str()).unwrap_or("");
+            Line::from(format!("[{}]", val))
+        };
+        frame.render_widget(Paragraph::new(display).style(val_style), value_area);
     }
 
     if let Some(err) = error {

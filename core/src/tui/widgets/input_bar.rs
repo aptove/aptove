@@ -21,7 +21,7 @@ pub struct AutocompleteState<'a> {
 pub fn render_input_bar(
     frame: &mut Frame,
     area: Rect,
-    input: &str,
+    input: &crate::tui::text_input::TextInput,
     hint: &str,
     autocomplete: Option<&AutocompleteState<'_>>,
 ) {
@@ -39,11 +39,24 @@ pub fn render_input_bar(
             Span::styled(hint, Style::default().fg(Color::DarkGray)),
         ])
     } else {
-        Line::from(vec![
-            Span::raw("> "),
-            Span::raw(input),
-            Span::styled("█", Style::default().fg(Color::White)),
-        ])
+        let before = input.before_cursor().to_owned();
+        let after_cursor = input.from_cursor().to_owned();
+        if let Some(c) = input.cursor_char() {
+            let rest: String = after_cursor.chars().skip(1).collect();
+            Line::from(vec![
+                Span::raw("> "),
+                Span::raw(before),
+                Span::styled(c.to_string(), Style::default().fg(Color::Black).bg(Color::White)),
+                Span::raw(rest),
+            ])
+        } else {
+            // Cursor at end.
+            Line::from(vec![
+                Span::raw("> "),
+                Span::raw(before),
+                Span::styled("█", Style::default().fg(Color::White)),
+            ])
+        }
     };
 
     let para = Paragraph::new(display)
