@@ -11,32 +11,34 @@ use tracing::{debug, error, info, warn};
 
 use crate::push::PushRelayClient;
 
-/// Configuration for the agent pool
+/// Configuration for the agent manager
 #[derive(Debug, Clone)]
-pub struct PoolConfig {
+pub struct AgentManagerConfig {
     /// How long to keep idle agents alive (no client connected)
     pub idle_timeout: Duration,
-    /// Maximum number of concurrent agent processes
-    pub max_agents: usize,
     /// Whether to buffer agent messages while client is disconnected
     pub buffer_messages: bool,
     /// Maximum number of buffered messages per agent
     pub max_buffer_size: usize,
+    /// Maximum number of devices that can be connected to a single agent.
+    /// When a new device connects and we're at the cap, the oldest connected
+    /// device is evicted. Per-device message buffers also use this limit.
+    pub max_devices: usize,
 }
 
-impl Default for PoolConfig {
+impl Default for AgentManagerConfig {
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_secs(1800),
-            max_agents: 10,
             buffer_messages: true,
             max_buffer_size: 10_000,
+            max_devices: 3,
         }
     }
 }
 
-/// A pooled agent process with its I/O handles
-pub struct PooledAgent {
+/// A managed agent process with its I/O handles
+pub struct ManagedAgent {
     /// The spawned child process
     process: Child,
     /// Sender for messages going to the agent (from WebSocket to stdin)
@@ -48,10 +50,13 @@ pub struct PooledAgent {
     pub connected: bool,
     /// When the client last disconnected (for idle timeout)
     pub disconnected_at: Option<Instant>,
-    /// Buffered messages from agent while client was disconnected (written by bridge.rs send-fail path)
-    pub message_buffer: Vec<String>,
+    /// Per-device message buffers, keyed by `device_client_id`.
+    /// When a WebSocket send fails for a specific device, the message is buffered here
+    /// so it can be replayed when that device reconnects. Each device gets its own
+    /// buffer (up to `max_buffer_size` messages per device, max `AgentManagerConfig::max_devices` devices).
+    pub message_buffers: HashMap<String, Vec<String>>,
     /// Overflow buffer written by the stdout broadcast task when there are 0 receivers.
-    /// Drained into message_buffer on reconnect.
+    /// Drained into all device buffers on the next reconnect.
     overflow_buffer: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Cached `initialize` response from the agent (raw JSON-RPC result).
     /// On reconnect we intercept the client's `initialize` request and reply
@@ -88,7 +93,7 @@ pub struct PooledAgent {
     stdout_kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-impl PooledAgent {
+impl ManagedAgent {
     /// Check if this agent's process is still running
     pub fn is_alive(&mut self) -> bool {
         match self.process.try_wait() {
@@ -108,7 +113,7 @@ impl PooledAgent {
         if let Some(tx) = self.stdout_kill_tx.take() {
             let _ = tx.send(());
         }
-        debug!("Killing pooled agent process");
+        debug!("Killing managed agent process");
         if let Err(e) = self.process.kill().await {
             error!("Failed to kill agent process: {}", e);
         }
@@ -121,10 +126,10 @@ impl PooledAgent {
     }
 }
 
-/// Manages a pool of long-lived agent processes keyed by auth token
-pub struct AgentPool {
-    pub(crate) agents: HashMap<String, PooledAgent>,
-    config: PoolConfig,
+/// Manages the long-lived agent process, keeping it alive across client disconnections
+pub struct AgentManager {
+    pub(crate) agents: HashMap<String, ManagedAgent>,
+    config: AgentManagerConfig,
     push_relay: Option<Arc<PushRelayClient>>,
     /// Forwards push delivery results (true = delivered, false = failed) to the TUI.
     push_result_tx: Option<mpsc::Sender<bool>>,
@@ -138,8 +143,8 @@ pub struct AgentPool {
     pub kill_notify: Arc<Notify>,
 }
 
-impl AgentPool {
-    pub fn new(config: PoolConfig) -> Self {
+impl AgentManager {
+    pub fn new(config: AgentManagerConfig) -> Self {
         Self {
             agents: HashMap::new(),
             config,
@@ -149,6 +154,11 @@ impl AgentPool {
             configured_agent_name: None,
             kill_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Maximum devices per agent (from `AgentManagerConfig.max_devices`).
+    pub fn max_devices(&self) -> usize {
+        self.config.max_devices
     }
 
     /// Set the working directory for spawned agent processes.
@@ -194,6 +204,7 @@ impl AgentPool {
         &mut self,
         token: &str,
         agent_command: &str,
+        device_client_id: &str,
     ) -> Result<(mpsc::Sender<String>, broadcast::Receiver<String>, Vec<String>, bool, Option<String>, Option<String>, broadcast::Sender<String>)> {
         // Check if we have an existing agent for this token
         if let Some(agent) = self.agents.get_mut(token) {
@@ -202,23 +213,31 @@ impl AgentPool {
                 agent.connected = true;
                 agent.disconnected_at = None;
 
-                // Drain messages buffered by the stdout task (broadcast Err path)
+                // Drain messages buffered by the stdout task (broadcast Err path).
+                // Overflow = messages produced when NO device was connected.
+                // All devices missed them, so distribute into all existing device buffers
+                // and also the reconnecting device's buffer.
                 {
                     let mut overflow = agent.overflow_buffer.lock().await;
                     let overflow_count = overflow.len();
                     if overflow_count > 0 {
-                        debug!("draining {} overflow message(s) into replay buffer", overflow_count);
-                    }
-                    for msg in overflow.drain(..) {
-                        if agent.message_buffer.len() < self.config.max_buffer_size {
-                            agent.message_buffer.push(msg);
+                        debug!("draining {} overflow message(s) into per-device buffers", overflow_count);
+                        // Ensure the reconnecting device has a buffer entry
+                        agent.message_buffers.entry(device_client_id.to_string()).or_default();
+                        for msg in overflow.drain(..) {
+                            for buf in agent.message_buffers.values_mut() {
+                                if buf.len() < self.config.max_buffer_size {
+                                    buf.push(msg.clone());
+                                }
+                            }
                         }
                     }
                 }
 
-                let buffered = std::mem::take(&mut agent.message_buffer);
+                // Return only this device's buffered messages
+                let buffered = agent.message_buffers.remove(device_client_id).unwrap_or_default();
                 if !buffered.is_empty() {
-                    debug!("Replaying {} buffered messages", buffered.len());
+                    debug!("Replaying {} buffered messages for device {}", buffered.len(), device_client_id);
                 }
 
                 let tx = agent.ws_to_agent_tx.clone();
@@ -229,35 +248,13 @@ impl AgentPool {
 
                 return Ok((tx, rx, buffered, true, cached_init, cached_session, broadcast_tx));
             } else {
-                warn!("Agent process died, removing from pool");
+                warn!("Agent process died, removing from manager");
                 self.agents.remove(token);
             }
         }
 
-        // Check max agents limit
-        if self.agents.len() >= self.config.max_agents {
-            let oldest_idle = self
-                .agents
-                .iter()
-                .filter(|(_, a)| !a.connected)
-                .min_by_key(|(_, a)| a.disconnected_at)
-                .map(|(k, _)| k.clone());
-
-            if let Some(key) = oldest_idle {
-                debug!("Evicting oldest idle agent to make room");
-                if let Some(mut agent) = self.agents.remove(&key) {
-                    agent.kill().await;
-                }
-            } else {
-                anyhow::bail!(
-                    "Agent pool is full ({} agents, all connected). Cannot spawn new agent.",
-                    self.config.max_agents
-                );
-            }
-        }
-
         // Spawn a new agent
-        info!("Spawning new pooled agent");
+        info!("Spawning new agent");
         self.spawn_agent(token, agent_command).await
     }
 
@@ -276,7 +273,7 @@ impl AgentPool {
             anyhow::bail!("Empty agent command");
         }
 
-        info!("🚀 Spawning pooled agent: {} {:?} (cwd: {})", parts[0], &parts[1..], self.working_dir.display());
+        info!("🚀 Spawning agent: {} {:?} (cwd: {})", parts[0], &parts[1..], self.working_dir.display());
 
         let mut child = Command::new(&parts[0])
             .args(&parts[1..])
@@ -303,15 +300,15 @@ impl AgentPool {
         tokio::spawn(async move {
             while let Some(msg) = ws_to_agent_rx.recv().await {
                 if let Err(e) = stdin_writer.write_all(msg.as_bytes()).await {
-                    error!("Failed to write to pooled agent stdin: {}", e);
+                    error!("Failed to write to agent stdin: {}", e);
                     break;
                 }
                 if let Err(e) = stdin_writer.write_all(b"\n").await {
-                    error!("Failed to write newline to pooled agent stdin: {}", e);
+                    error!("Failed to write newline to agent stdin: {}", e);
                     break;
                 }
                 if let Err(e) = stdin_writer.flush().await {
-                    error!("Failed to flush pooled agent stdin: {}", e);
+                    error!("Failed to flush agent stdin: {}", e);
                     break;
                 }
             }
@@ -352,7 +349,7 @@ impl AgentPool {
             };
             {
                 debug!(
-                    "Pooled agent stdout ({} bytes)",
+                    "Agent stdout ({} bytes)",
                     line.len(),
                 );
                 crate::file_log_layer::log_content_if_enabled(&line);
@@ -405,7 +402,7 @@ impl AgentPool {
                 }
             } // end line-processing block
             } // end loop
-            debug!("Pooled agent stdout reader task ended");
+            debug!("Agent stdout reader task ended");
         });
 
         // Background task: log stderr
@@ -413,18 +410,18 @@ impl AgentPool {
         tokio::spawn(async move {
             let mut lines = stderr_reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                debug!("Pooled agent stderr ({} bytes){}", line.len(), crate::file_log_layer::content_suffix(&line, 200));
+                debug!("Agent stderr ({} bytes){}", line.len(), crate::file_log_layer::content_suffix(&line, 200));
             }
-            debug!("Pooled agent stderr reader task ended");
+            debug!("Agent stderr reader task ended");
         });
 
-        let pooled = PooledAgent {
+        let managed = ManagedAgent {
             process: child,
             ws_to_agent_tx: ws_to_agent_tx.clone(),
             agent_to_ws_tx,
             connected: true,
             disconnected_at: None,
-            message_buffer: Vec::new(),
+            message_buffers: HashMap::new(),
             overflow_buffer,
             cached_init_response: None,
             stdout_kill_tx: Some(stdout_kill_tx),
@@ -436,7 +433,7 @@ impl AgentPool {
             connected_clients: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
-        self.agents.insert(token.to_string(), pooled);
+        self.agents.insert(token.to_string(), managed);
 
         let broadcast_tx = self.agents.get(token).unwrap().agent_to_ws_tx.clone();
 
@@ -548,7 +545,7 @@ impl AgentPool {
                 agent.kill().await;
             }
         }
-        info!("All pooled agents killed (agent command update)");
+        info!("All agents killed (agent command update)");
         // Wake all bridge/ping health-monitor connections so they close immediately.
         // This lets mobile clients retry without waiting for the spawn-error backoff.
         self.kill_notify.notify_waiters();
@@ -587,20 +584,19 @@ impl AgentPool {
         }
     }
 
-    /// Get pool statistics
-    pub fn stats(&self) -> PoolStats {
+    /// Get statistics
+    pub fn stats(&self) -> AgentManagerStats {
         let total = self.agents.len();
         let connected = self.agents.values().filter(|a| a.connected).count();
         let idle = total - connected;
-        PoolStats {
+        AgentManagerStats {
             total,
             connected,
             idle,
-            max: self.config.max_agents,
         }
     }
 
-    /// Check if the pool contains an agent for the given token
+    /// Check if the manager contains an agent for the given token
     #[allow(dead_code)]
     pub fn contains(&self, token: &str) -> bool {
         self.agents.contains_key(token)
@@ -619,23 +615,45 @@ impl AgentPool {
     }
 
     /// Buffer a message for a disconnected agent
-    pub fn buffer_message(&mut self, token: &str, message: String) {
+    /// Buffer a message for a specific device. Called when a WebSocket send fails
+    /// in Task 2 (device disconnected mid-session while other devices may still be connected).
+    pub fn buffer_message_for_device(&mut self, token: &str, device_id: &str, message: String) {
         if !self.config.buffer_messages {
             return;
         }
         if let Some(agent) = self.agents.get_mut(token) {
-            if agent.message_buffer.len() < self.config.max_buffer_size {
-                agent.message_buffer.push(message);
+            // Enforce per-agent device buffer cap
+            if !agent.message_buffers.contains_key(device_id)
+                && agent.message_buffers.len() >= self.config.max_devices
+            {
+                // Evict the oldest disconnected device buffer
+                let connected = agent.connected_clients.lock()
+                    .map(|g| g.keys().cloned().collect::<HashSet<_>>())
+                    .unwrap_or_default();
+                let evict_key = agent.message_buffers.keys()
+                    .find(|k| !connected.contains(*k))
+                    .cloned();
+                if let Some(key) = evict_key {
+                    debug!("Evicting orphaned device buffer for {} to make room for {}", key, device_id);
+                    agent.message_buffers.remove(&key);
+                } else {
+                    error!("All {} device buffers are for connected devices, dropping message for {}", self.config.max_devices, device_id);
+                    return;
+                }
+            }
+            let buf = agent.message_buffers.entry(device_id.to_string()).or_default();
+            if buf.len() < self.config.max_buffer_size {
+                buf.push(message);
             } else {
-                error!("Message buffer full for agent, dropping message");
+                error!("Message buffer full for device {}, dropping message", device_id);
             }
         }
     }
 
-    /// Shut down all agents in the pool
+    /// Shut down all agents
     #[allow(dead_code)]
     pub async fn shutdown_all(&mut self) {
-        info!("Shutting down all pooled agents ({} total)", self.agents.len());
+        info!("Shutting down all agents ({} total)", self.agents.len());
         let tokens: Vec<String> = self.agents.keys().cloned().collect();
         for token in tokens {
             if let Some(mut agent) = self.agents.remove(&token) {
@@ -645,27 +663,26 @@ impl AgentPool {
     }
 }
 
-/// Pool statistics
+/// Agent manager statistics
 #[derive(Debug)]
-pub struct PoolStats {
+pub struct AgentManagerStats {
     pub total: usize,
     pub connected: usize,
     pub idle: usize,
-    pub max: usize,
 }
 
-impl std::fmt::Display for PoolStats {
+impl std::fmt::Display for AgentManagerStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "AgentPool: {}/{} agents ({} connected, {} idle)",
-            self.total, self.max, self.connected, self.idle
+            "AgentManager: {} agents ({} connected, {} idle)",
+            self.total, self.connected, self.idle
         )
     }
 }
 
 /// Start the background reaper task that periodically checks for idle agents
-pub fn start_reaper(pool: Arc<RwLock<AgentPool>>, check_interval: Duration) -> tokio::task::JoinHandle<()> {
+pub fn start_reaper(pool: Arc<RwLock<AgentManager>>, check_interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(check_interval);
         loop {
@@ -674,7 +691,7 @@ pub fn start_reaper(pool: Arc<RwLock<AgentPool>>, check_interval: Duration) -> t
             pool.reap_idle_agents().await;
             let stats = pool.stats();
             if stats.total > 0 {
-                debug!("AgentPool stats: {}", stats);
+                debug!("AgentManager stats: {}", stats);
             }
         }
     })
@@ -684,44 +701,43 @@ pub fn start_reaper(pool: Arc<RwLock<AgentPool>>, check_interval: Duration) -> t
 mod tests {
     use super::*;
 
-    fn test_config() -> PoolConfig {
-        PoolConfig {
+    fn test_config() -> AgentManagerConfig {
+        AgentManagerConfig {
             idle_timeout: Duration::from_secs(2),
-            max_agents: 3,
             buffer_messages: true,
             max_buffer_size: 5,
+            ..AgentManagerConfig::default()
         }
     }
 
-    // ── PoolConfig defaults ──────────────────────────────────────────
+    // ── AgentManagerConfig defaults ──────────────────────────────────────────
 
     #[test]
-    fn pool_config_default_values() {
-        let cfg = PoolConfig::default();
+    fn config_default_values() {
+        let cfg = AgentManagerConfig::default();
         assert_eq!(cfg.idle_timeout, Duration::from_secs(1800));
-        assert_eq!(cfg.max_agents, 10);
         assert!(cfg.buffer_messages);
         assert_eq!(cfg.max_buffer_size, 10_000);
+        assert_eq!(cfg.max_devices, 3);
     }
 
-    // ── AgentPool::new ───────────────────────────────────────────────
+    // ── AgentManager::new ───────────────────────────────────────────────
 
     #[test]
-    fn new_pool_is_empty() {
-        let pool = AgentPool::new(test_config());
-        let stats = pool.stats();
+    fn new_manager_is_empty() {
+        let mgr = AgentManager::new(test_config());
+        let stats = mgr.stats();
         assert_eq!(stats.total, 0);
         assert_eq!(stats.connected, 0);
         assert_eq!(stats.idle, 0);
-        assert_eq!(stats.max, 3);
     }
 
     // ── get_or_spawn ─────────────────────────────────────────────────
 
     #[tokio::test]
     async fn spawn_new_agent_with_cat() {
-        let mut pool = AgentPool::new(test_config());
-        let result = pool.get_or_spawn("token_a", "cat").await;
+        let mut pool = AgentManager::new(test_config());
+        let result = pool.get_or_spawn("token_a", "cat", "device_a").await;
         assert!(result.is_ok());
 
         let (_tx, _rx, buffered, was_reused, cached_init, _cached_session, _) = result.unwrap();
@@ -738,14 +754,14 @@ mod tests {
 
     #[tokio::test]
     async fn reuse_existing_agent() {
-        let mut pool = AgentPool::new(test_config());
+        let mut pool = AgentManager::new(test_config());
 
         // First spawn
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         pool.mark_disconnected("token_a");
 
         // Reconnect
-        let (_tx, _rx, _buf, was_reused, _cached, _, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let (_tx, _rx, _buf, was_reused, _cached, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(was_reused, "second call should reuse the agent");
         assert_eq!(pool.stats().total, 1);
 
@@ -754,9 +770,9 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_different_tokens() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("token_b", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
+        let _ = pool.get_or_spawn("token_b", "cat", "device_b").await.unwrap();
 
         assert_eq!(pool.stats().total, 2);
         assert_eq!(pool.stats().connected, 2);
@@ -766,15 +782,15 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_with_invalid_command_fails() {
-        let mut pool = AgentPool::new(test_config());
-        let result = pool.get_or_spawn("token_a", "nonexistent_binary_xyz_42").await;
+        let mut pool = AgentManager::new(test_config());
+        let result = pool.get_or_spawn("token_a", "nonexistent_binary_xyz_42", "device_a").await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn spawn_with_empty_command_fails() {
-        let mut pool = AgentPool::new(test_config());
-        let result = pool.get_or_spawn("token_a", "").await;
+        let mut pool = AgentManager::new(test_config());
+        let result = pool.get_or_spawn("token_a", "", "device_a").await;
         assert!(result.is_err());
     }
 
@@ -782,8 +798,8 @@ mod tests {
 
     #[tokio::test]
     async fn mark_disconnected_updates_state() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         assert!(pool.agents.get("token_a").unwrap().connected);
 
@@ -817,10 +833,10 @@ mod tests {
     //   2. A broadcast message is received exactly once.
     #[tokio::test]
     async fn reconnect_does_not_duplicate_broadcast_messages() {
-        let mut pool = AgentPool::new(test_config());
+        let mut pool = AgentManager::new(test_config());
 
         // ── first "connection": get a subscriber ──────────────────────────────
-        let (_, rx1, _, _, _, _, _) = pool.get_or_spawn("tok", "cat").await.unwrap();
+        let (_, rx1, _, _, _, _, _) = pool.get_or_spawn("tok", "cat", "device_tok").await.unwrap();
 
         // Simulate Task 2 (agent_to_ws in bridge.rs) holding the receiver.
         let task = tokio::spawn(async move {
@@ -840,7 +856,7 @@ mod tests {
         pool.mark_disconnected("tok");
 
         // ── reconnect: second subscriber ──────────────────────────────────────
-        let (_, mut rx2, _, _, _, _, _) = pool.get_or_spawn("tok", "cat").await.unwrap();
+        let (_, mut rx2, _, _, _, _, _) = pool.get_or_spawn("tok", "cat", "device_tok").await.unwrap();
 
         let tx = pool.agents.get("tok").unwrap().agent_to_ws_tx.clone();
 
@@ -862,51 +878,15 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_clears_disconnected_state() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         pool.mark_disconnected("token_a");
 
         // Reconnect
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         let agent = pool.agents.get("token_a").unwrap();
         assert!(agent.connected);
         assert!(agent.disconnected_at.is_none());
-
-        pool.shutdown_all().await;
-    }
-
-    // ── max-agents limit ─────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn max_agents_evicts_idle() {
-        let mut pool = AgentPool::new(test_config()); // max_agents = 3
-
-        let _ = pool.get_or_spawn("t1", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t2", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t3", "cat").await.unwrap();
-        assert_eq!(pool.stats().total, 3);
-
-        // Disconnect one to make it evictable
-        pool.mark_disconnected("t1");
-
-        // 4th spawn should evict the idle agent
-        let _ = pool.get_or_spawn("t4", "cat").await.unwrap();
-        assert_eq!(pool.stats().total, 3);
-        assert!(!pool.agents.contains_key("t1"), "idle agent t1 should be evicted");
-    }
-
-    #[tokio::test]
-    async fn max_agents_all_connected_fails() {
-        let mut pool = AgentPool::new(test_config()); // max_agents = 3
-
-        let _ = pool.get_or_spawn("t1", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t2", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t3", "cat").await.unwrap();
-
-        // All are connected, so 4th should fail
-        let result = pool.get_or_spawn("t4", "cat").await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Agent pool is full"));
 
         pool.shutdown_all().await;
     }
@@ -915,15 +895,16 @@ mod tests {
 
     #[tokio::test]
     async fn reap_removes_timed_out_agents() {
-        let cfg = PoolConfig {
+        let cfg = AgentManagerConfig {
             idle_timeout: Duration::from_millis(50),
-            max_agents: 10,
+
             buffer_messages: false,
             max_buffer_size: 100,
+            ..AgentManagerConfig::default()
         };
-        let mut pool = AgentPool::new(cfg);
+        let mut pool = AgentManager::new(cfg);
 
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         pool.mark_disconnected("token_a");
 
         // Wait for timeout
@@ -935,15 +916,16 @@ mod tests {
 
     #[tokio::test]
     async fn reap_keeps_connected_agents() {
-        let cfg = PoolConfig {
+        let cfg = AgentManagerConfig {
             idle_timeout: Duration::from_millis(50),
-            max_agents: 10,
+
             buffer_messages: false,
             max_buffer_size: 100,
+            ..AgentManagerConfig::default()
         };
-        let mut pool = AgentPool::new(cfg);
+        let mut pool = AgentManager::new(cfg);
 
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         // Don't disconnect — stays connected
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -956,15 +938,16 @@ mod tests {
 
     #[tokio::test]
     async fn reap_keeps_recently_disconnected() {
-        let cfg = PoolConfig {
+        let cfg = AgentManagerConfig {
             idle_timeout: Duration::from_secs(60),
-            max_agents: 10,
+
             buffer_messages: false,
             max_buffer_size: 100,
+            ..AgentManagerConfig::default()
         };
-        let mut pool = AgentPool::new(cfg);
+        let mut pool = AgentManager::new(cfg);
 
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         pool.mark_disconnected("token_a");
 
         // Not enough time for timeout
@@ -978,72 +961,98 @@ mod tests {
 
     #[tokio::test]
     async fn buffer_message_stores_messages() {
-        let mut pool = AgentPool::new(test_config()); // buffer_messages = true, max_buffer_size = 5
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config()); // buffer_messages = true, max_buffer_size = 5
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         pool.mark_disconnected("token_a");
 
-        pool.buffer_message("token_a", "msg1".into());
-        pool.buffer_message("token_a", "msg2".into());
+        pool.buffer_message_for_device("token_a", "device_a", "msg1".into());
+        pool.buffer_message_for_device("token_a", "device_a", "msg2".into());
 
         let agent = pool.agents.get("token_a").unwrap();
-        assert_eq!(agent.message_buffer.len(), 2);
-        assert_eq!(agent.message_buffer[0], "msg1");
-        assert_eq!(agent.message_buffer[1], "msg2");
+        let buf = agent.message_buffers.get("device_a").unwrap();
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf[0], "msg1");
+        assert_eq!(buf[1], "msg2");
 
         pool.shutdown_all().await;
     }
 
     #[tokio::test]
     async fn buffer_message_respects_max_size() {
-        let mut pool = AgentPool::new(test_config()); // max_buffer_size = 5
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config()); // max_buffer_size = 5
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         for i in 0..10 {
-            pool.buffer_message("token_a", format!("msg{}", i));
+            pool.buffer_message_for_device("token_a", "device_a", format!("msg{}", i));
         }
 
         let agent = pool.agents.get("token_a").unwrap();
-        assert_eq!(agent.message_buffer.len(), 5, "should cap at max_buffer_size");
+        let buf = agent.message_buffers.get("device_a").unwrap();
+        assert_eq!(buf.len(), 5, "should cap at max_buffer_size");
 
         pool.shutdown_all().await;
     }
 
     #[tokio::test]
     async fn buffer_disabled_drops_messages() {
-        let cfg = PoolConfig {
+        let cfg = AgentManagerConfig {
             buffer_messages: false,
             ..test_config()
         };
-        let mut pool = AgentPool::new(cfg);
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(cfg);
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
-        pool.buffer_message("token_a", "msg1".into());
+        pool.buffer_message_for_device("token_a", "device_a", "msg1".into());
 
         let agent = pool.agents.get("token_a").unwrap();
-        assert!(agent.message_buffer.is_empty(), "buffering disabled, should drop");
+        assert!(agent.message_buffers.is_empty(), "buffering disabled, should drop");
 
         pool.shutdown_all().await;
     }
 
     #[tokio::test]
-    async fn reconnect_drains_buffer() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+    async fn reconnect_drains_device_buffer() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         pool.mark_disconnected("token_a");
 
-        pool.buffer_message("token_a", "buffered1".into());
-        pool.buffer_message("token_a", "buffered2".into());
+        pool.buffer_message_for_device("token_a", "device_a", "buffered1".into());
+        pool.buffer_message_for_device("token_a", "device_a", "buffered2".into());
 
-        // Reconnect — get_or_spawn returns the buffered messages
-        let (_tx, _rx, buffered, was_reused, _cached, _, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        // Reconnect — get_or_spawn returns this device's buffered messages
+        let (_tx, _rx, buffered, was_reused, _cached, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(was_reused);
         assert_eq!(buffered.len(), 2);
         assert_eq!(buffered[0], "buffered1");
         assert_eq!(buffered[1], "buffered2");
 
-        // Buffer should be drained
+        // Device buffer should be drained
         let agent = pool.agents.get("token_a").unwrap();
-        assert!(agent.message_buffer.is_empty());
+        assert!(!agent.message_buffers.contains_key("device_a"));
+
+        pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn buffer_per_device_isolation() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
+        pool.mark_disconnected("token_a");
+
+        // Buffer messages for two different devices
+        pool.buffer_message_for_device("token_a", "device_a", "for_a".into());
+        pool.buffer_message_for_device("token_a", "device_b", "for_b".into());
+
+        // Device A reconnects — only gets its own buffer
+        let (_tx, _rx, buffered, _, _, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
+        assert_eq!(buffered.len(), 1);
+        assert_eq!(buffered[0], "for_a");
+
+        // Device B's buffer is still there
+        let agent = pool.agents.get("token_a").unwrap();
+        let buf_b = agent.message_buffers.get("device_b").unwrap();
+        assert_eq!(buf_b.len(), 1);
+        assert_eq!(buf_b[0], "for_b");
 
         pool.shutdown_all().await;
     }
@@ -1052,8 +1061,8 @@ mod tests {
 
     #[tokio::test]
     async fn remove_agent_kills_and_removes() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert_eq!(pool.stats().total, 1);
 
         pool.remove_agent("token_a").await;
@@ -1062,10 +1071,10 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_all_clears_pool() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("t1", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t2", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t3", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("t1", "cat", "device_1").await.unwrap();
+        let _ = pool.get_or_spawn("t2", "cat", "device_2").await.unwrap();
+        let _ = pool.get_or_spawn("t3", "cat", "device_3").await.unwrap();
         assert_eq!(pool.stats().total, 3);
 
         pool.shutdown_all().await;
@@ -1075,28 +1084,27 @@ mod tests {
     // ── stats ────────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn stats_reflect_pool_state() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("t1", "cat").await.unwrap();
-        let _ = pool.get_or_spawn("t2", "cat").await.unwrap();
-        pool.mark_disconnected("t2");
+    async fn stats_reflect_state() {
+        let mut mgr = AgentManager::new(test_config());
+        let _ = mgr.get_or_spawn("t1", "cat", "device_1").await.unwrap();
+        let _ = mgr.get_or_spawn("t2", "cat", "device_2").await.unwrap();
+        mgr.mark_disconnected("t2");
 
-        let s = pool.stats();
+        let s = mgr.stats();
         assert_eq!(s.total, 2);
         assert_eq!(s.connected, 1);
         assert_eq!(s.idle, 1);
-        assert_eq!(s.max, 3);
-        assert!(format!("{}", s).contains("2/3 agents"));
+        assert!(format!("{}", s).contains("2 agents"));
 
-        pool.shutdown_all().await;
+        mgr.shutdown_all().await;
     }
 
     // ── is_alive ─────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn dead_agent_is_replaced_on_reconnect() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         // Kill the agent manually
         pool.agents.get_mut("token_a").unwrap().kill().await;
@@ -1104,7 +1112,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Reconnect should spawn fresh
-        let (_tx, _rx, _buf, was_reused, _cached, _, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let (_tx, _rx, _buf, was_reused, _cached, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(!was_reused, "dead agent should be replaced, not reused");
 
         pool.shutdown_all().await;
@@ -1114,18 +1122,19 @@ mod tests {
 
     #[tokio::test]
     async fn reaper_task_cleans_up() {
-        let cfg = PoolConfig {
+        let cfg = AgentManagerConfig {
             idle_timeout: Duration::from_millis(50),
-            max_agents: 10,
+
             buffer_messages: false,
             max_buffer_size: 100,
+            ..AgentManagerConfig::default()
         };
-        let pool = Arc::new(RwLock::new(AgentPool::new(cfg)));
+        let pool = Arc::new(RwLock::new(AgentManager::new(cfg)));
 
         // Spawn and disconnect an agent
         {
             let mut p = pool.write().await;
-            let _ = p.get_or_spawn("token_a", "cat").await.unwrap();
+            let _ = p.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
             p.mark_disconnected("token_a");
         }
 
@@ -1145,8 +1154,8 @@ mod tests {
 
     #[tokio::test]
     async fn cache_init_response_stores_and_returns() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         // No cached response initially
         let agent = pool.agents.get("token_a").unwrap();
@@ -1161,7 +1170,7 @@ mod tests {
 
         // Disconnect and reconnect — cached response should be returned
         pool.mark_disconnected("token_a");
-        let (_tx, _rx, _buf, was_reused, cached, _, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let (_tx, _rx, _buf, was_reused, cached, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(was_reused);
         assert_eq!(cached.as_deref(), Some(fake_init.as_str()));
 
@@ -1170,8 +1179,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_cached_init_for_fresh_spawn() {
-        let mut pool = AgentPool::new(test_config());
-        let (_tx, _rx, _buf, was_reused, cached, _, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let (_tx, _rx, _buf, was_reused, cached, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(!was_reused);
         assert!(cached.is_none(), "fresh spawn should have no cached init");
 
@@ -1180,8 +1189,8 @@ mod tests {
 
     #[tokio::test]
     async fn dead_agent_loses_cached_init() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         pool.cache_init_response(
             "token_a",
@@ -1193,7 +1202,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Reconnect — dead agent is replaced, so cached init is gone
-        let (_tx, _rx, _buf, was_reused, cached, _, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let (_tx, _rx, _buf, was_reused, cached, _, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(!was_reused, "dead agent should be replaced");
         assert!(cached.is_none(), "dead agent's cached init should not carry over");
 
@@ -1204,8 +1213,8 @@ mod tests {
 
     #[tokio::test]
     async fn cache_session_response_stores_and_returns() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         // No cached session response initially
         let agent = pool.agents.get("token_a").unwrap();
@@ -1220,7 +1229,7 @@ mod tests {
 
         // Disconnect and reconnect — cached session response should be returned
         pool.mark_disconnected("token_a");
-        let (_tx, _rx, _buf, was_reused, _cached_init, cached_session, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let (_tx, _rx, _buf, was_reused, _cached_init, cached_session, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(was_reused);
         assert_eq!(cached_session.as_deref(), Some(fake_session.as_str()));
 
@@ -1229,8 +1238,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_cached_session_for_fresh_spawn() {
-        let mut pool = AgentPool::new(test_config());
-        let (_tx, _rx, _buf, was_reused, _cached_init, cached_session, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let (_tx, _rx, _buf, was_reused, _cached_init, cached_session, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(!was_reused);
         assert!(cached_session.is_none(), "fresh spawn should have no cached session");
 
@@ -1239,8 +1248,8 @@ mod tests {
 
     #[tokio::test]
     async fn dead_agent_loses_cached_session() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         pool.cache_session_response(
             "token_a",
@@ -1252,7 +1261,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Reconnect — dead agent is replaced, so cached session is gone
-        let (_tx, _rx, _buf, was_reused, _cached_init, cached_session, _) = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let (_tx, _rx, _buf, was_reused, _cached_init, cached_session, _) = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
         assert!(!was_reused, "dead agent should be replaced");
         assert!(cached_session.is_none(), "dead agent's cached session should not carry over");
 
@@ -1261,11 +1270,11 @@ mod tests {
 
     // ── connected_clients eviction (duplicate-response prevention) ───
 
-    /// A fresh PooledAgent has an empty eviction map — no prior connections.
+    /// A fresh ManagedAgent has an empty eviction map — no prior connections.
     #[tokio::test]
     async fn connected_clients_starts_empty() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         let agent = pool.agents.get("token_a").unwrap();
         assert!(
@@ -1281,8 +1290,8 @@ mod tests {
     /// eviction signal to the stale connection.
     #[tokio::test]
     async fn same_device_reconnect_delivers_eviction_signal() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         let clients = pool
             .agents
@@ -1317,8 +1326,8 @@ mod tests {
     /// Multi-device use (e.g. iPhone + iPad connected simultaneously) is intentional.
     #[tokio::test]
     async fn different_devices_do_not_evict_each_other() {
-        let mut pool = AgentPool::new(test_config());
-        let _ = pool.get_or_spawn("token_a", "cat").await.unwrap();
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("token_a", "cat", "device_a").await.unwrap();
 
         let clients = pool
             .agents
@@ -1346,7 +1355,7 @@ mod tests {
     }
 
     /// The eviction receiver stays unresolved until the signal is explicitly sent.
-    /// This is a pure sync test — no pool or process needed.
+    /// This is a pure sync test — no agent or process needed.
     #[test]
     fn eviction_rx_is_pending_until_signal_sent() {
         let (tx, mut rx) = oneshot::channel::<()>();

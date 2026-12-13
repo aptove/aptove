@@ -98,7 +98,6 @@ Each item below has a dedicated page in `docs/aptove/advanced/`:
 | bridge → client | `bridge/requestPushToken` | Ask client to send its push token (only when push relay configured) |
 | bridge → client | `bridge/bufferReplayComplete` | Signal end of buffered message replay after reconnect |
 | bridge → client | `bridge/memoryLimitReached` | Notify client that `MEMORY.md` is full |
-| bridge → client | `bridge/remoteUserMessage` | Broadcast prompt content to other connected devices (multi-device sync) |
 | client → bridge | `bridge/registerPushToken` | Register device for push notifications |
 | client → bridge | `bridge/unregisterPushToken` | Deregister device |
 | client → bridge | `bridge/appendMemory` | Append a note to `MEMORY.md` |

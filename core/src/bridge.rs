@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use subtle::ConstantTimeEq;
 use tracing::{debug, error, info, warn};
 
-use crate::agent_pool::AgentPool;
+use crate::agent_manager::AgentManager;
 use crate::common_config::SlashCommandConfig;
 use crate::rate_limiter::RateLimiter;
 use crate::tls::TlsConfig;
@@ -99,7 +99,7 @@ pub struct StdioBridge {
     rate_limiter: Arc<RateLimiter>,
     tls_config: Option<Arc<TlsConfig>>,
     pairing_manager: Option<Arc<PairingManager>>,
-    agent_pool: Option<Arc<tokio::sync::RwLock<AgentPool>>>,
+    agent_manager: Option<Arc<tokio::sync::RwLock<AgentManager>>>,
     push_relay: Option<Arc<PushRelayClient>>,
     /// Optional resolver for webhook token → trigger mapping.
     webhook_resolver: Option<WebhookResolverFn>,
@@ -145,10 +145,10 @@ impl StdioBridge {
             port,
             bind_addr: "0.0.0.0".to_string(),
             auth_token: None,
-            rate_limiter: Arc::new(RateLimiter::new(10, 30)),
+            rate_limiter: Arc::new(RateLimiter::new(5, 30)),
             tls_config: None,
             pairing_manager: None,
-            agent_pool: None,
+            agent_manager: None,
             push_relay: None,
             webhook_resolver: None,
             webhook_rate_limiter: Arc::new(Mutex::new(TriggerRateLimiter::new())),
@@ -285,8 +285,8 @@ impl StdioBridge {
     }
 
     /// Enable agent pool for keep-alive sessions
-    pub fn with_agent_pool(mut self, pool: Arc<tokio::sync::RwLock<AgentPool>>) -> Self {
-        self.agent_pool = Some(pool);
+    pub fn with_agent_manager(mut self, pool: Arc<tokio::sync::RwLock<AgentManager>>) -> Self {
+        self.agent_manager = Some(pool);
         self
     }
 
@@ -371,7 +371,7 @@ impl StdioBridge {
                             let rate_limiter = Arc::clone(&rate_limiter);
                             let tls_config = tls_config.clone();
                             let pairing_manager = pairing_manager.clone();
-                            let agent_pool = self.agent_pool.clone();
+                            let agent_manager = self.agent_manager.clone();
                             let push_relay = self.push_relay.clone();
                             let webhook_resolver = webhook_resolver.clone();
                             let webhook_rate_limiter = Arc::clone(&webhook_rate_limiter);
@@ -395,7 +395,7 @@ impl StdioBridge {
                                     // TLS connection
                                     match tls.acceptor.accept(stream).await {
                                         Ok(tls_stream) => {
-                                            handle_connection_generic(tls_stream, agent_handle, auth_token, pairing_manager, agent_pool, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
+                                            handle_connection_generic(tls_stream, agent_handle, auth_token, pairing_manager, agent_manager, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
                                         }
                                         Err(e) => {
                                             warn!("🚫 TLS handshake failed: {}", e);
@@ -404,7 +404,7 @@ impl StdioBridge {
                                     }
                                 } else {
                                     // Plain TCP connection
-                                    handle_connection_generic(stream, agent_handle, auth_token, pairing_manager, agent_pool, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
+                                    handle_connection_generic(stream, agent_handle, auth_token, pairing_manager, agent_manager, push_relay, webhook_resolver, webhook_rate_limiter, client_ip_str, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
                                 };
 
                                 // Always remove connection when done
@@ -427,7 +427,7 @@ impl StdioBridge {
                     if let AgentHandle::Command(ref cmd_arc) = self.agent_handle {
                         *cmd_arc.lock().unwrap() = new_cmd.clone();
                     }
-                    if let Some(ref pool) = self.agent_pool {
+                    if let Some(ref pool) = self.agent_manager {
                         pool.write().await.kill_all_agents().await;
                     }
                     info!("🔄 Agent command updated to: {}", new_cmd);
@@ -490,7 +490,7 @@ async fn handle_connection_generic<S>(
     agent_handle: AgentHandle,
     auth_token: Arc<Option<String>>,
     pairing_manager: Option<Arc<PairingManager>>,
-    agent_pool: Option<Arc<tokio::sync::RwLock<AgentPool>>>,
+    agent_manager: Option<Arc<tokio::sync::RwLock<AgentManager>>>,
     push_relay: Option<Arc<PushRelayClient>>,
     webhook_resolver: Option<WebhookResolverFn>,
     webhook_rate_limiter: Arc<Mutex<TriggerRateLimiter>>,
@@ -563,7 +563,7 @@ where
     let prefixed_stream = PrefixedStream::new(request_bytes, stream);
     
     // Continue with WebSocket handling
-    handle_websocket_connection(prefixed_stream, agent_handle, auth_token, agent_pool, push_relay, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
+    handle_websocket_connection(prefixed_stream, agent_handle, auth_token, agent_manager, push_relay, working_dir, slash_commands, memory_path, memory_max_bytes, ws_max_message_bytes, bridge_agent_id, agent_name, config_dir, tasks_dir, cmd_changed_tx).await
 }
 
 /// Handle a pairing request - validate the code and return connection details
@@ -978,7 +978,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 /// Handle WebSocket connection after initial HTTP parsing
-async fn handle_websocket_connection<S>(stream: S, agent_handle: AgentHandle, auth_token: Arc<Option<String>>, agent_pool: Option<Arc<tokio::sync::RwLock<AgentPool>>>, push_relay: Option<Arc<PushRelayClient>>, working_dir: PathBuf, slash_commands: Arc<Vec<SlashCommandConfig>>, memory_path: Option<PathBuf>, memory_max_bytes: u64, ws_max_message_bytes: usize, bridge_agent_id: String, agent_name: String, config_dir: Option<PathBuf>, tasks_dir: Option<PathBuf>, cmd_changed_tx: Option<mpsc::Sender<String>>) -> Result<()>
+async fn handle_websocket_connection<S>(stream: S, agent_handle: AgentHandle, auth_token: Arc<Option<String>>, agent_manager: Option<Arc<tokio::sync::RwLock<AgentManager>>>, push_relay: Option<Arc<PushRelayClient>>, working_dir: PathBuf, slash_commands: Arc<Vec<SlashCommandConfig>>, memory_path: Option<PathBuf>, memory_max_bytes: u64, ws_max_message_bytes: usize, bridge_agent_id: String, agent_name: String, config_dir: Option<PathBuf>, tasks_dir: Option<PathBuf>, cmd_changed_tx: Option<mpsc::Sender<String>>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1056,7 +1056,7 @@ where
     let device_client_id = extracted_client_id.lock().await.clone();
 
     // Decide whether to use pool-based or legacy handling
-    if let Some(pool) = agent_pool {
+    if let Some(pool) = agent_manager {
         if client_token.is_empty() {
             warn!("Keep-alive enabled but no auth token found, falling back to legacy mode");
             handle_websocket_with_handle(ws_stream, agent_handle, push_relay, working_dir).await
@@ -1114,7 +1114,7 @@ async fn handle_websocket_pooled<S>(
     agent_command: String,
     cmd_arc: Option<Arc<std::sync::Mutex<String>>>,
     token: String,
-    pool: Arc<tokio::sync::RwLock<AgentPool>>,
+    pool: Arc<tokio::sync::RwLock<AgentManager>>,
     push_relay: Option<Arc<PushRelayClient>>,
     working_dir: PathBuf,
     slash_commands: Arc<Vec<SlashCommandConfig>>,
@@ -1204,7 +1204,7 @@ where
     // Multi-device echo in Task 1 fetches the sender on-demand from the pool instead.
     let (ws_to_agent_tx, mut agent_to_ws_rx, buffered, was_reused, cached_init, cached_session, _) = {
         let mut pool = pool.write().await;
-        match pool.get_or_spawn(&token, &agent_command).await {
+        match pool.get_or_spawn(&token, &agent_command, &device_client_id).await {
             Ok(result) => result,
             Err(e) => {
                 // Notify the client that the AI agent process failed to start before closing.
@@ -1232,22 +1232,38 @@ where
         debug!("🆕 Started new agent session");
     }
 
-    // Evict any stale connection from the same device.
-    // When iOS perceives a disconnect and reconnects, the bridge may still have the
-    // previous connection alive (TCP keepalive hasn't expired). The persistent
-    // device_client_id lets us identify the reconnect and signal the old connection
-    // to close, preventing both from being subscribed to the broadcast channel
-    // simultaneously (which would cause duplicate AI responses on the device).
+    // Evict any stale connection from the same device, and enforce the per-agent
+    // device cap (pool config max_devices). When more devices connect than the cap
+    // allows, the oldest device is evicted to make room.
     //
     // Returns Some(rx) if the eviction signal was registered; None if the agent
     // entry was not found in the pool (should not happen in normal flow). Task 2
     // uses pending() as a substitute when None so its select loop is unaffected.
     let evict_rx_opt: Option<tokio::sync::oneshot::Receiver<()>> = {
         let pool_read = pool.read().await;
+        let max_devices = pool_read.max_devices();
         if let Some(agent) = pool_read.agents.get(&token) {
             let (evict_tx, evict_rx) = tokio::sync::oneshot::channel::<()>();
-            let old_tx = agent.connected_clients.lock().unwrap()
-                .insert(device_client_id.clone(), evict_tx);
+            let mut clients = agent.connected_clients.lock().unwrap();
+
+            // If this is a new device and we're at the cap, evict the oldest device
+            if !clients.contains_key(&device_client_id)
+                && clients.len() >= max_devices
+            {
+                // Evict the first (oldest inserted) device that isn't the current one
+                let evict_key = clients.keys()
+                    .find(|k| *k != &device_client_id)
+                    .cloned();
+                if let Some(key) = evict_key {
+                    info!("📱 Device cap reached ({}) — evicting oldest device {} to make room for {}",
+                        max_devices, key, device_client_id);
+                    if let Some(old_tx) = clients.remove(&key) {
+                        let _ = old_tx.send(());
+                    }
+                }
+            }
+
+            let old_tx = clients.insert(device_client_id.clone(), evict_tx);
             if let Some(old) = old_tx {
                 info!("🔁 Evicting stale connection for device {} (reconnect detected)", device_client_id);
                 let _ = old.send(());
@@ -1427,8 +1443,6 @@ where
     let pending_for_task1 = pending_first_msg;
     let pending_session_for_task1 = pending_session_msg;
     let ws_to_agent_tx_clone = ws_to_agent_tx.clone();
-    let token_for_echo = token.clone(); // used to look up broadcast tx on-demand
-    let device_client_id_for_task1 = device_client_id.clone();
     let push_relay_for_register = push_relay.clone();
     let registered_tokens_for_register = Arc::clone(&registered_push_tokens);
     let memory_path_for_task1 = memory_path.clone();
@@ -1953,36 +1967,6 @@ where
                             }
                         }
 
-                        // Echo session/prompt to all connected clients for multi-device sync
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if v.get("method").and_then(|m| m.as_str()) == Some("session/prompt") {
-                                if let Some(params) = v.get("params") {
-                                    let prompt_content = params.get("prompt").cloned()
-                                        .unwrap_or(serde_json::Value::Array(vec![]));
-                                    let echo = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "method": "bridge/remoteUserMessage",
-                                        "params": {
-                                            "bridgeAgentId": bridge_agent_id_task1,
-                                            "senderId": device_client_id_for_task1,
-                                            "content": prompt_content
-                                        }
-                                    });
-                                    if let Ok(echo_str) = serde_json::to_string(&echo) {
-                                        // Look up the broadcast sender on-demand instead of
-                                        // holding a long-lived clone. A long-lived clone keeps
-                                        // the channel open after kill_all_agents() drops all
-                                        // pool entries, preventing Task 2 from seeing
-                                        // RecvError::Closed and closing the WebSocket.
-                                        let broadcast_opt = pool_for_set_name.read().await.get_broadcast_tx(&token_for_echo);
-                                        if let Some(tx) = broadcast_opt {
-                                            let _ = tx.send(echo_str);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
                         if ws_to_agent_tx_clone.send(text).await.is_err() {
                             error!("Failed to send to agent channel");
                             break;
@@ -2008,6 +1992,7 @@ where
     // Task 2: Agent → WebSocket (via broadcast channel)
     let shutdown_tx_clone = shutdown_tx.clone();
     let token_for_buffer = token.clone();
+    let device_id_for_buffer = device_client_id.clone();
     let pool_for_buffer = Arc::clone(&pool);
     let agent_name_for_push = {
         let pool = pool.read().await;
@@ -2216,7 +2201,7 @@ where
                     if let Err(e) = ws_sender.send(Message::Text(line.clone().into())).await {
                         warn!("ws_sender.send() FAILED — client disconnected: {}", e);
                         let mut pool = pool_for_buffer.write().await;
-                        pool.buffer_message(&token_for_buffer, line);
+                        pool.buffer_message_for_device(&token_for_buffer, &device_id_for_buffer, line);
                         // Send push notification since client is disconnected
                         if let Some(ref relay) = push_relay {
                             debug!("triggering push via relay (active-connection-drop path)");

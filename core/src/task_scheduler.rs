@@ -285,7 +285,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 /// is connected (the notification is best-effort).
 pub async fn start_scheduler(
     tasks_dir: PathBuf,
-    pool: std::sync::Arc<tokio::sync::RwLock<crate::agent_pool::AgentPool>>,
+    pool: std::sync::Arc<tokio::sync::RwLock<crate::agent_manager::AgentManager>>,
     token: String,
     agent_command: String,
     cwd: String,
@@ -330,7 +330,7 @@ pub async fn start_scheduler(
                 // triggers a push notification as normal.
                 let (ws_to_agent_tx, agent_rx, _, _, _, _, _) = {
                     let mut pool_guard = pool.write().await;
-                    match pool_guard.get_or_spawn(&token, &agent_command).await {
+                    match pool_guard.get_or_spawn(&token, &agent_command, "__scheduler__").await {
                         Ok(result) => result,
                         Err(e) => {
                             error!("⏰ Task '{}' failed: could not spawn agent: {}", task.name, e);

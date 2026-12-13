@@ -171,6 +171,12 @@ pub struct CommonConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
 
+    /// Maximum number of devices that can be connected simultaneously to a
+    /// single agent. When a new device connects and the cap is reached, the
+    /// oldest connected device is evicted. Default: 3.
+    #[serde(default = "max_devices_per_agent_default")]
+    pub max_devices_per_agent: usize,
+
     /// Enable DEBUG mode: shows DEBUG-level logs in the TUI and writes AI message
     /// content (prompts and replies) to the log file for troubleshooting.
     /// Toggle at runtime with the `/debug` command. Default: `false`.
@@ -194,6 +200,7 @@ fn log_file_max_mb_default() -> u64 { 10 }
 fn log_file_count_default() -> usize { 5 }
 fn memory_max_kb_default() -> u64 { 1024 }
 fn ws_max_message_mb_default() -> u64 { 50 }
+fn max_devices_per_agent_default() -> usize { 3 }
 fn push_generic_title_default() -> bool { false }
 fn is_false(v: &bool) -> bool { !v }
 
@@ -244,6 +251,7 @@ impl Default for CommonConfig {
             ws_max_message_mb: 50,
             last_transport: None,
             agent_name: None,
+            max_devices_per_agent: 3,
             debug_mode: false,
             push_generic_title: false,
         }

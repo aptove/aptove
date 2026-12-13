@@ -37,7 +37,7 @@ use crate::common_config::{CommonConfig, SlashCommandConfig};
 use crate::push::PushRelayClient;
 use crate::transport;
 use crate::tui::events::{AppEvent, BridgeEvent};
-use crate::agent_pool::{AgentPool, PoolConfig, start_reaper};
+use crate::agent_manager::{AgentManager, AgentManagerConfig, start_reaper};
 
 /// Build the transport handle for a given transport name using the plugin registry.
 pub fn build_transport(
@@ -250,9 +250,13 @@ pub async fn run_bridge(
         }
     });
 
+    let max_devices = config.max_devices_per_agent;
     let mut bridge = StdioBridge::new(agent_command.clone(), port)
         .with_bind_addr(bind_address)
         .with_auth_token(Some(config.auth_token.clone()))
+        // +5 headroom: rate limiter checks before WebSocket upgrade/device eviction,
+        // so reconnecting devices need extra slots to avoid being rejected.
+        .with_rate_limits(max_devices + 5, 30)
         .with_pairing(Arc::clone(&pm))
         .with_bridge_agent_id(config.agent_id.clone())
         .with_agent_name(agent_name.clone())
@@ -265,7 +269,8 @@ pub async fn run_bridge(
         bridge = bridge.with_external_tls();
     }
 
-    let mut pool_builder = AgentPool::new(PoolConfig::default())
+    let mgr_config = AgentManagerConfig { max_devices, ..AgentManagerConfig::default() };
+    let mut pool_builder = AgentManager::new(mgr_config)
         .with_working_dir(cwd.clone().into())
         .with_configured_agent_name(agent_name.clone());
     if let Some(ref relay) = push_relay_arc {
@@ -284,7 +289,7 @@ pub async fn run_bridge(
     }
     let pool = std::sync::Arc::new(tokio::sync::RwLock::new(pool_builder));
     let _reaper = start_reaper(pool.clone(), std::time::Duration::from_secs(60));
-    bridge = bridge.with_agent_pool(pool.clone());
+    bridge = bridge.with_agent_manager(pool.clone());
 
     if let Some(relay) = push_relay_arc {
         bridge = bridge.with_push_relay(relay);

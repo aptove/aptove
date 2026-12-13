@@ -2,7 +2,7 @@
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub mod agent_pool;
+pub mod agent_manager;
 pub mod bridge;
 pub mod common_config;
 pub mod device_id;
