@@ -233,6 +233,30 @@ cargo test
 
 ## Logging
 
+### Log file location
+
+Aptove stores per-project config and logs under `~/.aptove/projects/<cwd>/`, where `<cwd>` is the working directory the binary was launched in, with path separators preserved.
+
+```
+~/.aptove/projects/<cwd>/
+├── common.toml          # bridge configuration
+├── logs/
+│   ├── aptove.log       # current log file
+│   ├── aptove.log.1     # rotated (most recent)
+│   ├── aptove.log.2     # rotated
+│   └── ...
+└── tasks/               # scheduled task JSON files
+```
+
+For example, if Aptove is running in `/home/user/projects/myapp`, the logs are at:
+```
+~/.aptove/projects/home/user/projects/myapp/logs/aptove.log
+```
+
+When the user shares a working directory, look for logs at this path — **not** in the working directory itself.
+
+### Log levels
+
 Use the correct `tracing` log level for every message:
 
 | Level | When to use |
