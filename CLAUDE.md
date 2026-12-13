@@ -80,7 +80,7 @@ Each item below has a dedicated page in `docs/aptove/advanced/`:
 |-----------|-----------------------|----------|
 | Initialize intercept on reconnect | `initialize` | session-resumption |
 | Session request intercept on reconnect | `session/new`, `session/load`, `session/resume` | session-resumption |
-| Synthetic `session/load` error on fresh agents | `session/load` | session-load-error |
+| ~~Synthetic `session/load` error on fresh agents~~ (removed) | `session/load` | session-load-error |
 | Memory injection into first `session/prompt` | `session/prompt` | memory-injection |
 | Silent memory-consolidation `session/prompt` | `session/prompt` (synthesized) | memory-consolidation |
 | Memory-update response suppression | Agent responses to `__memory_update_*` ID | memory-consolidation |

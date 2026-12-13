@@ -1894,36 +1894,13 @@ where
                             }
                         }
 
-                        // On fresh agents, intercept session/load and return a
-                        // synthetic error. A just-spawned agent has no sessions to
-                        // load, and some agents (e.g. Goose) hang on unknown
-                        // session IDs. The synthetic error lets the client fall
-                        // through to session/new and get the correct new session ID.
-                        // Also track session request IDs so Task 2 can cache the
-                        // session/new response.
+                        // Track session/new request IDs and inject MCP diagnostics server.
+                        // session/load is always forwarded to the agent — the agent
+                        // returns its own error if it doesn't recognise the session,
+                        // and the client handles the fallback to session/new.
                         if needs_init_capture {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                                 let method = v.get("method").and_then(|m| m.as_str());
-                                if method == Some("session/load") {
-                                    if let Some(req_id) = v.get("id") {
-                                        let session_id = v.pointer("/params/sessionId")
-                                            .and_then(|s| s.as_str())
-                                            .or_else(|| v.pointer("/params/sessionId/value").and_then(|s| s.as_str()))
-                                            .unwrap_or("unknown");
-                                        info!("🔄 Session not found on fresh agent — client will create new session with conversation context (id={}, session={})", req_id, session_id);
-                                        let error_response = serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "error": {
-                                                "code": -32602,
-                                                "message": "Invalid params",
-                                                "data": format!("Session not found (fresh agent): {}", session_id)
-                                            }
-                                        });
-                                        let _ = inject_tx.send(serde_json::to_string(&error_response).unwrap_or_default()).await;
-                                    }
-                                    continue; // Don't forward session/load to agent
-                                }
                                 // Track session/new request IDs and inject MCP diagnostics server
                                 if method == Some("session/new") {
                                     if let Some(id) = v.get("id") {
@@ -2127,8 +2104,10 @@ where
                             let data = err.get("data").and_then(|d| d.as_str()).unwrap_or("");
                             if msg.to_lowercase().contains("authentication") || msg.to_lowercase().contains("unauthorized") {
                                 error!("🔐 Agent returned authentication error (code={}, message=\"{}\") — check API key / agent auth config", code, msg);
-                            } else if msg.contains("Session not found") || data.contains("Session not found") {
-                                warn!("🗑️ Agent reported 'Session not found' — invalidating cached session");
+                            } else if code == -32602 && err.get("data").and_then(|d| d.get("sessionId")).is_some()
+                                || (msg.contains("Session") && msg.contains("not found"))
+                                || (data.contains("Session") && data.contains("not found")) {
+                                warn!("🗑️ Agent reported session not found (code={}, message=\"{}\") — invalidating cached session", code, msg);
                                 let mut pool = pool_for_capture.write().await;
                                 pool.clear_session_response(&token_for_capture);
                             } else {
