@@ -3115,20 +3115,28 @@ async fn files_content_response(working_dir: &std::path::Path, path: &str) -> St
     match tokio::fs::read(&target).await {
         Err(_) => file_browse_error("bridge/files/contentResponse", path, "not_found"),
         Ok(bytes) => {
-            if is_text_mime(mime) {
+            // For known text MIME types or unknown extensions (octet-stream),
+            // attempt UTF-8 decode so text files with unrecognized extensions
+            // (e.g. .env, .lock, Dockerfile, Makefile) are shown as text.
+            let try_text = is_text_mime(mime) || mime == "application/octet-stream";
+            if try_text {
                 match String::from_utf8(bytes) {
-                    Ok(text) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "method": "bridge/files/contentResponse",
-                        "params": {
-                            "path": path,
-                            "mimeType": mime,
-                            "encoding": "text",
-                            "data": text,
-                        }
-                    }).to_string(),
+                    Ok(text) => {
+                        // For octet-stream that decoded as UTF-8, use text/plain
+                        let effective_mime = if mime == "application/octet-stream" { "text/plain" } else { mime };
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "bridge/files/contentResponse",
+                            "params": {
+                                "path": path,
+                                "mimeType": effective_mime,
+                                "encoding": "text",
+                                "data": text,
+                            }
+                        }).to_string()
+                    }
                     Err(e) => {
-                        // Not valid UTF-8 despite text/* MIME — fall back to base64
+                        // Not valid UTF-8 — fall back to base64
                         use base64::{Engine, engine::general_purpose};
                         let encoded = general_purpose::STANDARD.encode(e.into_bytes());
                         serde_json::json!({
