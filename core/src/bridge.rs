@@ -1285,6 +1285,20 @@ where
     // and update the pool cache. Set for fresh connections and forwarded session requests.
     let mut needs_session_capture_flag = false;
 
+    // Delivery confirmation buffer: accumulates messages sent via WebSocket since
+    // the client's last outgoing message forwarded to the agent. On disconnect,
+    // remaining entries are flushed into the per-device message buffer so they can
+    // be replayed on the next reconnect — handling the case where TCP send succeeded
+    // but the iOS app didn't process the data (e.g. app suspended in background).
+    let max_delivery_buffer = {
+        let pool_guard = pool.read().await;
+        pool_guard.max_buffer_size()
+    };
+    let delivery_buffer: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let delivery_buffer_for_task1 = Arc::clone(&delivery_buffer);
+    let delivery_buffer_for_task2 = Arc::clone(&delivery_buffer);
+
     // If reconnecting and we have a cached initialize response, intercept the
     // client's `initialize` request and reply with the cached response.
     // This prevents the agent from being re-initialized and losing its state.
@@ -1336,14 +1350,27 @@ where
         // Replay buffered messages only when the same session was resumed (intercepted).
         // When the session was forwarded (thread switch / new thread), the buffer contains
         // messages from the OLD session — replaying them would route them into the wrong
-        // thread's conversation on the client side.
+        // thread's conversation on the client side. In that case, preserve them in the
+        // delivery buffer so they are flushed back on disconnect and retried next time.
         let total = buffered.len();
         if needs_session_capture_flag && total > 0 {
-            debug!("Skipping {} buffered message(s) — session was forwarded (thread switch)", total);
+            debug!("Deferring {} buffered message(s) — session was forwarded (thread switch)", total);
+            let mut buf = delivery_buffer.lock().await;
+            for msg in buffered.into_iter() {
+                if buf.len() < max_delivery_buffer {
+                    buf.push(msg);
+                }
+            }
         } else if total > 0 {
             debug!("Replaying {} buffered message(s) after session resume", total);
+            let mut buf = delivery_buffer.lock().await;
             for (i, msg) in buffered.into_iter().enumerate() {
                 debug!("Buffered [{}/{}] ({}B){}", i + 1, total, msg.len(), crate::file_log_layer::content_suffix(&msg, 200));
+                // Add to delivery buffer so the message survives if the client
+                // disconnects before processing (e.g. background reconnect).
+                if buf.len() < max_delivery_buffer {
+                    buf.push(msg.clone());
+                }
                 if let Err(e) = ws_sender.send(Message::Text(msg.into())).await {
                     error!("Failed to replay buffered message: {}", e);
                 }
@@ -1434,20 +1461,6 @@ where
         pool_guard.get_registered_push_tokens(&token)
             .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())))
     };
-
-    // Delivery confirmation buffer: accumulates messages sent via WebSocket since
-    // the client's last outgoing message forwarded to the agent. On disconnect,
-    // remaining entries are flushed into the per-device message buffer so they can
-    // be replayed on the next reconnect — handling the case where TCP send succeeded
-    // but the iOS app didn't process the data (e.g. app suspended in background).
-    let max_delivery_buffer = {
-        let pool_guard = pool.read().await;
-        pool_guard.max_buffer_size()
-    };
-    let delivery_buffer: Arc<tokio::sync::Mutex<Vec<String>>> =
-        Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let delivery_buffer_for_task1 = Arc::clone(&delivery_buffer);
-    let delivery_buffer_for_task2 = Arc::clone(&delivery_buffer);
 
     // Task 1: WebSocket → Agent (via channel)
     // pending_first_msg holds the pre-read first message (the `initialize` request)
