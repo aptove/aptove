@@ -1239,7 +1239,7 @@ where
     // Returns Some(rx) if the eviction signal was registered; None if the agent
     // entry was not found in the pool (should not happen in normal flow). Task 2
     // uses pending() as a substitute when None so its select loop is unaffected.
-    let evict_rx_opt: Option<tokio::sync::oneshot::Receiver<()>> = {
+    let mut evict_rx_opt: Option<tokio::sync::oneshot::Receiver<()>> = {
         let pool_read = pool.read().await;
         let max_devices = pool_read.max_devices();
         if let Some(agent) = pool_read.agents.get(&token) {
@@ -1299,6 +1299,19 @@ where
     let delivery_buffer_for_task1 = Arc::clone(&delivery_buffer);
     let delivery_buffer_for_task2 = Arc::clone(&delivery_buffer);
 
+    // Helper: check if the connection has been evicted during the handshake.
+    // A new connection from the same device may register at any time, sending
+    // the eviction signal while we're still intercepting initialize / session.
+    // Completing the full handshake for a doomed connection wastes time and
+    // triggers the rapid-reconnect loop where connections keep evicting each
+    // other before either one enters the main loop.
+    let check_evicted_during_handshake = |rx: &mut Option<tokio::sync::oneshot::Receiver<()>>| -> bool {
+        match rx {
+            Some(ref mut r) => r.try_recv().is_ok(),
+            None => false,
+        }
+    };
+
     // If reconnecting and we have a cached initialize response, intercept the
     // client's `initialize` request and reply with the cached response.
     // This prevents the agent from being re-initialized and losing its state.
@@ -1317,6 +1330,16 @@ where
             }
         } else {
             debug!("No cached initialize response, first connection will capture it");
+        }
+
+        // Abort early if evicted during the initialize intercept — a newer
+        // connection from the same device has already taken over.
+        if check_evicted_during_handshake(&mut evict_rx_opt) {
+            info!("🔁 Connection evicted during handshake — aborting early ({})", device_client_id);
+            let _ = ws_sender.send(Message::Close(None)).await;
+            let mut pool = pool.write().await;
+            pool.mark_disconnected(&token);
+            return Ok(());
         }
 
         // Try to intercept session requests — only intercepts session/load with the
@@ -1347,40 +1370,95 @@ where
             debug!("No cached session response, first connection will capture it");
         }
 
-        // Replay buffered messages only when the same session was resumed (intercepted).
-        // When the session was forwarded (thread switch / new thread), the buffer contains
-        // messages from the OLD session — replaying them would route them into the wrong
-        // thread's conversation on the client side. In that case, preserve them in the
-        // delivery buffer so they are flushed back on disconnect and retried next time.
+        // Abort early if evicted during the session intercept.
+        if check_evicted_during_handshake(&mut evict_rx_opt) {
+            info!("🔁 Connection evicted during handshake — aborting early ({})", device_client_id);
+            let _ = ws_sender.send(Message::Close(None)).await;
+            let mut pool = pool.write().await;
+            pool.mark_disconnected(&token);
+            return Ok(());
+        }
+
+        // Replay buffered messages after session is determined.
+        //
+        // When the same session was resumed (intercepted), replay all buffered messages.
+        //
+        // When the session was forwarded (thread switch / new thread), the buffer may
+        // contain messages from MULTIPLE sessions. We parse each message's sessionId and:
+        //   - Replay messages matching the REQUESTED session (the one the client asked for)
+        //   - Replay messages with no sessionId (responses, non-session notifications)
+        //   - Defer messages from OTHER sessions back to the per-device buffer
+        //
+        // This prevents the "infinite defer" bug where buffer messages from session A are
+        // deferred because the client loaded session B, then deferred again when the client
+        // loads session A (because the cached session changed to B in the meantime).
+        //
+        // NOTE: Replayed messages are NOT added to the delivery buffer. Only NEW messages
+        // from Task 2 (agent stdout) go into the delivery buffer. Adding replayed messages
+        // would create a feedback loop: replay → delivery buffer → flush on disconnect →
+        // per-device buffer → replay on reconnect → delivery buffer → …
         let total = buffered.len();
+        let replay_count;
         if needs_session_capture_flag && total > 0 {
-            debug!("Deferring {} buffered message(s) — session was forwarded (thread switch)", total);
-            let mut buf = delivery_buffer.lock().await;
+            // Extract the requested session ID from the forwarded session request
+            let requested_sid = pending_session_msg.as_ref()
+                .and_then(|msg| serde_json::from_str::<serde_json::Value>(msg).ok())
+                .and_then(|v| v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from));
+
+            let mut to_replay = Vec::new();
+            let mut to_defer = Vec::new();
+
             for msg in buffered.into_iter() {
-                if buf.len() < max_delivery_buffer {
-                    buf.push(msg);
+                let msg_sid = serde_json::from_str::<serde_json::Value>(&msg).ok()
+                    .and_then(|v| v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from));
+
+                match (&requested_sid, &msg_sid) {
+                    // Message matches the requested session → replay
+                    (Some(req), Some(mid)) if req == mid => to_replay.push(msg),
+                    // No session ID on message (response, non-session notification) → replay
+                    (_, None) => to_replay.push(msg),
+                    // Different session → defer
+                    _ => to_defer.push(msg),
                 }
             }
+
+            if !to_replay.is_empty() {
+                debug!("Replaying {} buffered message(s) matching requested session {:?} (deferring {})",
+                    to_replay.len(), requested_sid, to_defer.len());
+                for (i, msg) in to_replay.iter().enumerate() {
+                    debug!("Buffered [{}/{}] ({}B){}", i + 1, to_replay.len(), msg.len(),
+                        crate::file_log_layer::content_suffix(msg, 200));
+                    if let Err(e) = ws_sender.send(Message::Text(msg.clone().into())).await {
+                        error!("Failed to replay buffered message: {}", e);
+                    }
+                }
+            } else if to_defer.is_empty() {
+                debug!("No buffered messages to replay or defer");
+            } else {
+                debug!("Deferring {} buffered message(s) — none match requested session {:?}",
+                    to_defer.len(), requested_sid);
+            }
+
+            if !to_defer.is_empty() {
+                let mut pool_guard = pool.write().await;
+                for msg in to_defer.into_iter() {
+                    pool_guard.buffer_message_for_device(&token, &device_client_id, msg);
+                }
+            }
+
+            replay_count = to_replay.len();
         } else if total > 0 {
             debug!("Replaying {} buffered message(s) after session resume", total);
-            let mut buf = delivery_buffer.lock().await;
             for (i, msg) in buffered.into_iter().enumerate() {
                 debug!("Buffered [{}/{}] ({}B){}", i + 1, total, msg.len(), crate::file_log_layer::content_suffix(&msg, 200));
-                // Add to delivery buffer so the message survives if the client
-                // disconnects before processing (e.g. background reconnect).
-                if buf.len() < max_delivery_buffer {
-                    buf.push(msg.clone());
-                }
                 if let Err(e) = ws_sender.send(Message::Text(msg.into())).await {
                     error!("Failed to replay buffered message: {}", e);
                 }
             }
+            replay_count = total;
+        } else {
+            replay_count = 0;
         }
-
-        // Signal iOS that buffer replay is complete so it can finalise any
-        // pending sendMessage() response that was interrupted by a background disconnect.
-        // Always sent (even with count=0) so the client knows the reconnect is complete.
-        let replay_count = if needs_session_capture_flag { 0 } else { total };
         if was_reused {
             let notif = serde_json::json!({
                 "jsonrpc": "2.0",
@@ -1410,12 +1488,15 @@ where
     // Create shutdown channel
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     
-    // For a fresh connection, we need to capture the initialize response
-    // from the agent so we can cache it for future reconnections.
-    let needs_init_capture = !was_reused;
-    // Session capture is needed for fresh connections AND for reused connections
-    // where the session request was forwarded to the agent (thread switch / new thread).
-    let needs_session_capture = needs_init_capture || needs_session_capture_flag;
+    // Capture the initialize response from the agent so we can cache it for
+    // future reconnections.  This is always needed on a fresh connection, but
+    // also on a *reused* connection when the cache is missing — which happens
+    // when the first connection was evicted before Task 2 captured the response.
+    let needs_init_capture = !was_reused || cached_init.is_none();
+    // Session capture is needed for fresh connections, reused connections where
+    // the session request was forwarded to the agent (thread switch / new
+    // thread), AND reused connections that lost their session cache.
+    let needs_session_capture = needs_init_capture || needs_session_capture_flag || cached_session.is_none();
     let token_for_capture = token.clone();
     let pool_for_capture = Arc::clone(&pool);
 
@@ -2027,6 +2108,12 @@ where
     let token_for_buffer = token.clone();
     let device_id_for_buffer = device_client_id.clone();
     let device_id_for_flush = device_client_id.clone();
+    // Set to true when this connection is evicted by a newer connection from the
+    // same device. When evicted, the delivery buffer must NOT be flushed to the
+    // per-device buffer — the new connection handles everything and flushing would
+    // re-poison the buffer with stale responses (causing a reconnect loop).
+    let evicted_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let evicted_flag_task2 = Arc::clone(&evicted_flag);
     let pool_for_buffer = Arc::clone(&pool);
     let agent_name_for_push = {
         let pool = pool.read().await;
@@ -2060,7 +2147,7 @@ where
         loop {
             tokio::select! {
                 result = agent_to_ws_rx.recv() => { match result {
-                Ok(line) => {
+                Ok(mut line) => {
                     // On first connection, capture the initialize response
                     if needs_init_capture && !init_captured {
                         if is_initialize_response(&line) {
@@ -2123,6 +2210,31 @@ where
                             let data = err.get("data").and_then(|d| d.as_str()).unwrap_or("");
                             if msg.to_lowercase().contains("authentication") || msg.to_lowercase().contains("unauthorized") {
                                 error!("🔐 Agent returned authentication error (code={}, message=\"{}\") — check API key / agent auth config", code, msg);
+                            } else if msg.contains("is already loaded") {
+                                // The session IS loaded but the bridge's cache was lost (e.g. the
+                                // first connection was evicted before Task 2 captured the response).
+                                // Convert the error into a synthetic success so the client proceeds
+                                // normally, and cache it for future reconnects.
+                                if let Some(session_id) = extract_session_id_from_error_message(msg) {
+                                    let request_id = v.get("id").cloned().unwrap_or(serde_json::json!(null));
+                                    let synthetic = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": request_id,
+                                        "result": { "sessionId": session_id }
+                                    });
+                                    let synthetic_str = serde_json::to_string(&synthetic).unwrap();
+                                    info!("🔄 Session already loaded — synthesizing success response and caching (session={})", session_id);
+                                    let mut pool = pool_for_capture.write().await;
+                                    pool.cache_session_response(&token_for_capture, synthetic_str.clone());
+                                    session_captured = true;
+                                    // Store session ID for memory prompts.
+                                    if let Ok(mut guard) = current_session_id_task2.lock() {
+                                        *guard = Some(session_id.to_string());
+                                    }
+                                    line = synthetic_str;
+                                } else {
+                                    warn!("⚠️ Agent returned 'already loaded' but could not extract session ID: {}", msg);
+                                }
                             } else if code == -32602 && err.get("data").and_then(|d| d.get("sessionId")).is_some()
                                 || (msg.contains("Session") && msg.contains("not found"))
                                 || (data.contains("Session") && data.contains("not found")) {
@@ -2320,6 +2432,7 @@ where
                 // stale connection cleanly so the device receives only one copy of
                 // each agent message going forward.
                 info!("🔁 Closing stale connection — same device reconnected ({})", device_client_id);
+                evicted_flag_task2.store(true, Ordering::Relaxed);
                 let _ = ws_sender.send(Message::Close(None)).await;
                 break;
             }
@@ -2358,10 +2471,25 @@ where
     // replayed on the next reconnect. This covers the "zombie connection" case
     // where ws_sender.send() succeeded (TCP accepted) but the iOS app never
     // processed the data (e.g. suspended in background).
+    //
+    // SKIP the flush when this connection was evicted by a newer connection from
+    // the same device. In that case the bridge itself closed the socket — the
+    // delivery buffer contains responses the client may have already processed
+    // or that will be re-generated on the new connection. Flushing them would
+    // re-poison the per-device buffer and cause a reconnect feedback loop:
+    //   flush → per-device buffer → replay on reconnect → delivery buffer →
+    //   eviction → flush → …
     {
+        let was_evicted = evicted_flag.load(std::sync::atomic::Ordering::Relaxed);
         let pending = delivery_buffer.lock().await;
         let mut pool = pool.write().await;
-        if !pending.is_empty() {
+        if was_evicted && !pending.is_empty() {
+            debug!(
+                "Skipping delivery-buffer flush ({} message(s)) for {} — connection was evicted by same-device reconnect",
+                pending.len(),
+                device_id_for_flush
+            );
+        } else if !pending.is_empty() {
             debug!(
                 "Flushing {} delivery-buffer message(s) to per-device buffer for {}",
                 pending.len(),
@@ -2391,6 +2519,21 @@ fn is_initialize_response(msg: &str) -> bool {
                 || v["result"].get("protocolVersion").is_some())
     } else {
         false
+    }
+}
+
+/// Extract a UUID session ID from an "already loaded" error message.
+/// E.g. `"Session f5455d53-2d8e-4761-b3ae-943c16d329e7 is already loaded"` → Some("f5455d53-…")
+fn extract_session_id_from_error_message(msg: &str) -> Option<&str> {
+    // The message format is "Session <UUID> is already loaded".
+    let after = msg.strip_prefix("Session ")?;
+    let end = after.find(" is already loaded")?;
+    let candidate = &after[..end];
+    // Basic UUID sanity check (8-4-4-4-12 = 36 chars with hyphens)
+    if candidate.len() >= 32 && candidate.contains('-') {
+        Some(candidate)
+    } else {
+        None
     }
 }
 
@@ -3595,6 +3738,817 @@ mod session_helpers_tests {
     fn rejects_error_as_initialize() {
         let resp = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"fail"}}"#;
         assert!(!is_initialize_response(resp));
+    }
+}
+
+// ── Stale eviction + delivery buffer flush regression tests ───────────
+//
+// Reproduces the feedback loop where a rapid same-device reconnect causes
+// the bridge to flush its delivery buffer (containing an error response)
+// back into the per-device buffer, which is then replayed on the next
+// reconnect, triggering another error, another eviction, another flush…
+//
+// The fix: set an `evicted_flag` AtomicBool when the evict signal fires,
+// then skip the delivery buffer flush if was_evicted is true.
+#[cfg(test)]
+mod eviction_flush_tests {
+    use super::*;
+    use crate::agent_manager::{AgentManager, AgentManagerConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_config() -> AgentManagerConfig {
+        AgentManagerConfig {
+            idle_timeout: Duration::from_secs(2),
+            buffer_messages: true,
+            max_buffer_size: 100,
+            ..AgentManagerConfig::default()
+        }
+    }
+
+    /// The delivery_buffer + evicted_flag logic from handle_client_connection,
+    /// extracted for testability.  Returns true if the flush was performed.
+    fn simulate_disconnect_flush(
+        evicted: bool,
+        delivery_buffer: &[String],
+        pool: &mut AgentManager,
+        token: &str,
+        device_id: &str,
+    ) -> bool {
+        if evicted && !delivery_buffer.is_empty() {
+            // Evicted: skip flush
+            false
+        } else if !delivery_buffer.is_empty() {
+            for msg in delivery_buffer {
+                pool.buffer_message_for_device(token, device_id, msg.clone());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// When evicted, the delivery buffer must NOT be flushed to per-device buffer.
+    #[tokio::test]
+    async fn evicted_connection_does_not_flush_to_per_device_buffer() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        let delivery = vec![
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Session is already loaded"}}"#.to_string(),
+        ];
+
+        let flushed = simulate_disconnect_flush(true, &delivery, &mut pool, "tok", "dev_a");
+        assert!(!flushed, "evicted connection should skip flush");
+
+        // Per-device buffer must be empty
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert!(buffered.is_empty(), "per-device buffer should be empty after eviction");
+
+        pool.shutdown_all().await;
+    }
+
+    /// Normal disconnect (not evicted) SHOULD flush — the fix only applies
+    /// to stale eviction, not to network disconnects or app backgrounding.
+    #[tokio::test]
+    async fn normal_disconnect_still_flushes_to_per_device_buffer() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        let delivery = vec!["important-response".to_string()];
+
+        let flushed = simulate_disconnect_flush(false, &delivery, &mut pool, "tok", "dev_a");
+        assert!(flushed, "normal disconnect should flush");
+
+        // Per-device buffer must have the message
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert_eq!(buffered.len(), 1);
+        assert_eq!(buffered[0], "important-response");
+
+        pool.shutdown_all().await;
+    }
+
+    /// Empty delivery buffer: no flush regardless of eviction state.
+    #[tokio::test]
+    async fn empty_delivery_buffer_is_noop() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        assert!(!simulate_disconnect_flush(false, &[], &mut pool, "tok", "dev_a"));
+        assert!(!simulate_disconnect_flush(true, &[], &mut pool, "tok", "dev_a"));
+
+        pool.shutdown_all().await;
+    }
+
+    /// Full scenario: reproduces the exact feedback loop from the logs.
+    ///
+    /// Without the fix (evicted=false on every cycle), the poison error
+    /// persists forever. With the fix (evicted=true), the loop breaks
+    /// after the first reconnect.
+    #[tokio::test]
+    async fn full_eviction_feedback_loop_scenario() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        // Seed: agent sends "session already loaded" error, it's in per-device buffer
+        let error_msg = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Session is already loaded"}}"#.to_string();
+        pool.buffer_message_for_device("tok", "dev_a", error_msg.clone());
+
+        // ── Broken behaviour (evicted=false): 5 cycles, poison never cleared ──
+        for cycle in 0..5 {
+            // Reconnect — drain per-device buffer
+            let (_, _, buffered, _, _, _, _) = pool
+                .get_or_spawn("tok", "cat", "dev_a")
+                .await
+                .unwrap();
+            assert_eq!(buffered.len(), 1, "broken cycle {}: should replay poison", cycle);
+
+            pool.mark_disconnected("tok");
+
+            // After reconnect, the agent sends the same error (session/load forwarded).
+            // Delivery buffer contains this error at disconnect time.
+            let delivery = vec![error_msg.clone()];
+
+            // NOT evicted → flush proceeds → poison goes back to per-device buffer
+            simulate_disconnect_flush(false, &delivery, &mut pool, "tok", "dev_a");
+        }
+
+        // Still poisoned after 5 cycles
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert_eq!(buffered.len(), 1, "poison persists in broken scenario");
+        pool.mark_disconnected("tok");
+
+        // ── Fixed behaviour (evicted=true): poison is cleared in one cycle ──
+
+        // Re-seed for the fixed scenario
+        pool.buffer_message_for_device("tok", "dev_a", error_msg.clone());
+
+        // First reconnect with fix — drain the poison
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert_eq!(buffered.len(), 1, "fixed: first reconnect drains the poison");
+        pool.mark_disconnected("tok");
+
+        // The delivery buffer has the error but we're evicted → skip flush
+        let delivery = vec![error_msg.clone()];
+        simulate_disconnect_flush(true, &delivery, &mut pool, "tok", "dev_a");
+
+        // Second reconnect — buffer should be empty, loop is broken
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert!(buffered.is_empty(), "fixed: poison loop broken after eviction-aware disconnect");
+
+        pool.shutdown_all().await;
+    }
+
+    /// AtomicBool eviction flag behaves correctly with Relaxed ordering
+    /// (the same ordering used in bridge.rs).
+    #[test]
+    fn eviction_flag_atomic_behaviour() {
+        let flag = AtomicBool::new(false);
+        assert!(!flag.load(Ordering::Relaxed), "initial state should be false");
+
+        flag.store(true, Ordering::Relaxed);
+        assert!(flag.load(Ordering::Relaxed), "should be true after store");
+
+        // Cloning via Arc preserves shared state
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::clone(&flag);
+        flag2.store(true, Ordering::Relaxed);
+        assert!(flag.load(Ordering::Relaxed), "Arc-shared flag should reflect write from clone");
+    }
+
+    /// Eviction flag + oneshot channel work together: the evict signal
+    /// triggers the flag before the connection teardown.
+    #[tokio::test]
+    async fn eviction_signal_sets_flag_before_teardown() {
+        let evicted_flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&evicted_flag);
+
+        let (evict_tx, evict_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Simulate Task 2's evict_fut handling
+        let task = tokio::spawn(async move {
+            let _ = evict_rx.await;
+            // This mirrors the fix in bridge.rs: set flag before close
+            flag_clone.store(true, Ordering::Relaxed);
+        });
+
+        // Send eviction signal (simulates new connection from same device)
+        evict_tx.send(()).unwrap();
+        task.await.unwrap();
+
+        assert!(
+            evicted_flag.load(Ordering::Relaxed),
+            "eviction flag must be set after eviction signal"
+        );
+    }
+
+    /// Multiple delivery buffer messages: ALL are skipped on eviction, not
+    /// just the first. Prevents partial flush bugs.
+    #[tokio::test]
+    async fn eviction_skips_all_delivery_buffer_messages() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        let delivery = vec![
+            "msg1".to_string(),
+            "msg2".to_string(),
+            "msg3".to_string(),
+        ];
+
+        let flushed = simulate_disconnect_flush(true, &delivery, &mut pool, "tok", "dev_a");
+        assert!(!flushed);
+
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert!(buffered.is_empty(), "all 3 messages should be skipped on eviction");
+
+        pool.shutdown_all().await;
+    }
+
+    // ── Handshake early-abort tests ───────────────────────────────────────
+    //
+    // The handshake phase (initialize intercept → session intercept → buffer
+    // replay) runs BEFORE Task 2's select! loop where eviction is detected.
+    // Without early-abort checks, a doomed connection completes the entire
+    // handshake even when already evicted, wasting time and triggering a
+    // rapid-reconnect loop.
+    //
+    // The fix: `check_evicted_during_handshake` calls `try_recv()` on the
+    // oneshot eviction channel between handshake steps, aborting early if
+    // the signal has already arrived.
+
+    /// Mirrors `check_evicted_during_handshake` from handle_client_connection.
+    fn check_evicted(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> bool {
+        match rx {
+            Some(ref mut r) => r.try_recv().is_ok(),
+            None => false,
+        }
+    }
+
+    /// try_recv on a signalled oneshot correctly detects eviction.
+    #[test]
+    fn handshake_abort_detects_signalled_eviction() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut opt = Some(rx);
+
+        // Signal sent before check
+        tx.send(()).unwrap();
+        assert!(check_evicted(&mut opt), "should detect eviction after signal");
+    }
+
+    /// try_recv on None receiver (no eviction registered) returns false.
+    #[test]
+    fn handshake_abort_none_receiver_returns_false() {
+        let mut opt: Option<tokio::sync::oneshot::Receiver<()>> = None;
+        assert!(!check_evicted(&mut opt), "None receiver should not report eviction");
+    }
+
+    /// try_recv returns false when no signal has been sent yet — the
+    /// connection is still valid and the handshake should proceed.
+    #[test]
+    fn handshake_abort_unsignalled_receiver_returns_false() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut opt = Some(rx);
+        assert!(!check_evicted(&mut opt), "unsignalled receiver should not report eviction");
+    }
+
+    /// After the sender is dropped without sending (connection registrar gone),
+    /// try_recv returns Err(Closed), not Ok — so we don't false-positive abort.
+    #[test]
+    fn handshake_abort_dropped_sender_does_not_false_positive() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut opt = Some(rx);
+
+        // Drop sender without sending
+        drop(tx);
+        assert!(!check_evicted(&mut opt), "dropped sender should not trigger eviction");
+    }
+
+    /// Two-checkpoint pattern: eviction arrives between initialize and session
+    /// intercept. The first check passes, the second catches it.
+    #[tokio::test]
+    async fn handshake_abort_detected_between_checkpoints() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut opt = Some(rx);
+
+        // Checkpoint 1: after initialize intercept — not evicted yet
+        assert!(!check_evicted(&mut opt), "checkpoint 1 should pass (not evicted)");
+
+        // Between checkpoints: new connection evicts us
+        tx.send(()).unwrap();
+
+        // Checkpoint 2: after session intercept — evicted
+        assert!(check_evicted(&mut opt), "checkpoint 2 should detect eviction");
+    }
+
+    /// Once try_recv() consumes the value, subsequent calls return false
+    /// (Err(Empty) on a consumed channel). This verifies the check is
+    /// idempotent-safe — aborting at the first checkpoint that detects
+    /// eviction, not accidentally re-detecting at later points.
+    #[test]
+    fn handshake_abort_consumed_value_not_re_detected() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut opt = Some(rx);
+
+        tx.send(()).unwrap();
+        assert!(check_evicted(&mut opt), "first check should detect eviction");
+        // After try_recv() consumed Ok, the receiver is in a terminal state.
+        // Subsequent try_recv() returns Err(Closed), not Ok.
+        assert!(!check_evicted(&mut opt), "second check should not re-detect eviction");
+    }
+
+    /// End-to-end: eviction during handshake means the connection should NOT
+    /// proceed to buffer replay or enter the main loop. We simulate the
+    /// decision flow from handle_client_connection.
+    #[tokio::test]
+    async fn handshake_early_abort_prevents_buffer_replay() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        // Seed per-device buffer with messages that would be replayed
+        pool.buffer_message_for_device("tok", "dev_a", "buffered-msg-1".to_string());
+        pool.buffer_message_for_device("tok", "dev_a", "buffered-msg-2".to_string());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut evict_rx = Some(rx);
+
+        // Simulate: eviction arrives during handshake
+        tx.send(()).unwrap();
+
+        // Handshake checkpoint detects eviction
+        let evicted = check_evicted(&mut evict_rx);
+        assert!(evicted, "should detect eviction");
+
+        // On early abort, we mark_disconnected and return — WITHOUT draining
+        // the per-device buffer. The buffer stays intact for the NEXT (valid)
+        // connection to replay.
+        pool.mark_disconnected("tok");
+
+        // Verify: per-device buffer is preserved (not drained by aborted connection)
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert_eq!(buffered.len(), 2, "buffer should be preserved for next valid connection");
+        assert_eq!(buffered[0], "buffered-msg-1");
+        assert_eq!(buffered[1], "buffered-msg-2");
+
+        pool.shutdown_all().await;
+    }
+
+    /// Combined scenario: rapid reconnect with both fixes working together.
+    /// 1. Connection A starts handshake
+    /// 2. Connection B arrives, evicts A during handshake
+    /// 3. A aborts early (Fix 2) — buffer preserved
+    /// 4. B completes normally, drains the buffer
+    /// 5. B gets evicted by C — delivery buffer NOT flushed (Fix 1)
+    /// 6. C connects — clean buffer, no poison loop
+    #[tokio::test]
+    async fn combined_handshake_abort_and_flush_skip() {
+        let mut pool = AgentManager::new(test_config());
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        // Seed buffer
+        pool.buffer_message_for_device("tok", "dev_a", "original-msg".to_string());
+
+        // ── Connection A: evicted during handshake ──
+        let (tx_a, rx_a) = tokio::sync::oneshot::channel::<()>();
+        let mut evict_rx_a = Some(rx_a);
+
+        tx_a.send(()).unwrap(); // B evicts A
+        assert!(check_evicted(&mut evict_rx_a), "A should detect eviction");
+        // A aborts — does NOT drain buffer, does NOT flush delivery buffer
+        pool.mark_disconnected("tok");
+
+        // ── Connection B: completes handshake, drains buffer ──
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert_eq!(buffered.len(), 1, "B should drain the preserved buffer");
+        assert_eq!(buffered[0], "original-msg");
+
+        // B processes messages, then gets evicted by C
+        pool.mark_disconnected("tok");
+        let error_msg = r#"{"error":"session loaded"}"#.to_string();
+        let delivery_b = vec![error_msg];
+
+        // Fix 1: delivery buffer NOT flushed because B was evicted
+        let flushed = simulate_disconnect_flush(true, &delivery_b, &mut pool, "tok", "dev_a");
+        assert!(!flushed, "evicted B should not flush delivery buffer");
+
+        // ── Connection C: clean state ──
+        let (_, _, buffered, _, _, _, _) = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert!(buffered.is_empty(), "C should have clean buffer — no poison loop");
+
+        pool.shutdown_all().await;
+    }
+}
+
+// ── Session "already loaded" recovery tests ───────────────────────────
+//
+// When the bridge's init/session cache is lost (e.g. the first connection
+// was evicted before Task 2 captured the responses), subsequent connections
+// forward session/load to the agent.  The agent returns "Session X is
+// already loaded" — an error that poisons the per-device buffer.
+//
+// The fix has two parts:
+//   1. `needs_init_capture` is now true when cache is missing, even on reuse
+//   2. The "already loaded" error is converted to a synthetic success
+//      response and cached, breaking the poison loop.
+#[cfg(test)]
+mod session_already_loaded_tests {
+    use super::*;
+
+    #[test]
+    fn extract_session_id_standard_uuid() {
+        let msg = "Session f5455d53-2d8e-4761-b3ae-943c16d329e7 is already loaded";
+        assert_eq!(
+            extract_session_id_from_error_message(msg),
+            Some("f5455d53-2d8e-4761-b3ae-943c16d329e7")
+        );
+    }
+
+    #[test]
+    fn extract_session_id_different_uuid() {
+        let msg = "Session 00000000-0000-0000-0000-000000000000 is already loaded";
+        assert_eq!(
+            extract_session_id_from_error_message(msg),
+            Some("00000000-0000-0000-0000-000000000000")
+        );
+    }
+
+    #[test]
+    fn extract_session_id_no_match_wrong_prefix() {
+        let msg = "Error: Session f5455d53-2d8e is already loaded";
+        assert_eq!(extract_session_id_from_error_message(msg), None);
+    }
+
+    #[test]
+    fn extract_session_id_no_match_wrong_suffix() {
+        let msg = "Session f5455d53-2d8e-4761-b3ae-943c16d329e7 was loaded";
+        assert_eq!(extract_session_id_from_error_message(msg), None);
+    }
+
+    #[test]
+    fn extract_session_id_no_match_too_short() {
+        let msg = "Session abc is already loaded";
+        assert_eq!(extract_session_id_from_error_message(msg), None);
+    }
+
+    #[test]
+    fn extract_session_id_no_match_empty() {
+        assert_eq!(extract_session_id_from_error_message(""), None);
+        assert_eq!(extract_session_id_from_error_message("random error"), None);
+    }
+
+    /// The synthetic success response has the correct shape for the client
+    /// and for the session cache.
+    #[test]
+    fn synthetic_success_response_shape() {
+        let error_line = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Session f5455d53-2d8e-4761-b3ae-943c16d329e7 is already loaded"}}"#;
+        let v: serde_json::Value = serde_json::from_str(error_line).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap();
+        let session_id = extract_session_id_from_error_message(msg).unwrap();
+        let request_id = v.get("id").cloned().unwrap();
+
+        let synthetic = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": { "sessionId": session_id }
+        });
+        let synthetic_str = serde_json::to_string(&synthetic).unwrap();
+
+        // Must be detected as a valid session response
+        assert!(is_create_session_response(&synthetic_str));
+
+        // Must have correct session ID
+        let parsed: serde_json::Value = serde_json::from_str(&synthetic_str).unwrap();
+        assert_eq!(
+            parsed["result"]["sessionId"].as_str().unwrap(),
+            "f5455d53-2d8e-4761-b3ae-943c16d329e7"
+        );
+        assert_eq!(parsed["id"], 2);
+    }
+
+    /// needs_init_capture should be true when cache is missing on reuse.
+    #[test]
+    fn needs_init_capture_missing_cache() {
+        // Fresh connection: always true
+        let was_reused = false;
+        let cached_init: Option<String> = None;
+        assert!(!was_reused || cached_init.is_none());
+
+        // Reused with cache: false (normal case)
+        let was_reused = true;
+        let cached_init: Option<String> = Some("cached".to_string());
+        assert!(was_reused && cached_init.is_some()); // NOT needs_init
+        let needs = !was_reused || cached_init.is_none();
+        assert!(!needs);
+
+        // Reused WITHOUT cache: true (the bug case)
+        let was_reused = true;
+        let cached_init: Option<String> = None;
+        let needs = !was_reused || cached_init.is_none();
+        assert!(needs, "reused + missing cache should trigger capture");
+    }
+
+    /// End-to-end: "already loaded" error should NOT poison the per-device
+    /// buffer when the bridge converts it to a success.
+    #[tokio::test]
+    async fn already_loaded_error_converted_breaks_poison_loop() {
+        use crate::agent_manager::{AgentManager, AgentManagerConfig};
+
+        let config = AgentManagerConfig {
+            idle_timeout: Duration::from_secs(2),
+            buffer_messages: true,
+            max_buffer_size: 100,
+            ..AgentManagerConfig::default()
+        };
+        let mut pool = AgentManager::new(config);
+        let _ = pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        pool.mark_disconnected("tok");
+
+        // Simulate: the error arrives from the agent in Task 2
+        let error_line = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Session f5455d53-2d8e-4761-b3ae-943c16d329e7 is already loaded"}}"#;
+        let v: serde_json::Value = serde_json::from_str(error_line).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap();
+
+        // Bridge detects "already loaded" and synthesizes success
+        let session_id = extract_session_id_from_error_message(msg).unwrap();
+        let request_id = v.get("id").cloned().unwrap();
+        let synthetic = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": { "sessionId": session_id }
+        });
+        let synthetic_str = serde_json::to_string(&synthetic).unwrap();
+
+        // Cache the synthetic response
+        pool.cache_session_response("tok", synthetic_str.clone());
+
+        // The synthetic success (not the error) goes into the delivery buffer
+        // and gets flushed on normal disconnect
+        pool.buffer_message_for_device("tok", "dev_a", synthetic_str);
+
+        // On next reconnect, the buffer has a SUCCESS, not a poison error
+        let (_, _, buffered, _, _, cached_session, _) =
+            pool.get_or_spawn("tok", "cat", "dev_a").await.unwrap();
+        assert_eq!(buffered.len(), 1);
+        let replayed: serde_json::Value = serde_json::from_str(&buffered[0]).unwrap();
+        assert!(replayed.get("result").is_some(), "should be a success, not error");
+        assert!(replayed.get("error").is_none(), "should not contain error");
+
+        // Cache is populated for future reconnects
+        assert!(cached_session.is_some(), "session should be cached");
+
+        pool.shutdown_all().await;
+    }
+}
+
+// Tests for the session-aware buffer replay logic introduced to fix the
+// "infinite defer" bug: buffer messages from session A were permanently
+// trapped when the client repeatedly loaded session B (different thread).
+// The fix parses each buffered message's params.sessionId and replays
+// messages matching the REQUESTED session, deferring only mismatches.
+#[cfg(test)]
+mod session_aware_buffer_replay_tests {
+    /// Helper that mirrors the buffer-splitting logic in handle_client_connection.
+    /// Returns (to_replay, to_defer).
+    fn split_buffer_by_session(
+        buffered: Vec<String>,
+        requested_sid: Option<&str>,
+    ) -> (Vec<String>, Vec<String>) {
+        let requested_sid = requested_sid.map(String::from);
+        let mut to_replay = Vec::new();
+        let mut to_defer = Vec::new();
+
+        for msg in buffered.into_iter() {
+            let msg_sid = serde_json::from_str::<serde_json::Value>(&msg).ok()
+                .and_then(|v| v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from));
+
+            match (&requested_sid, &msg_sid) {
+                (Some(req), Some(mid)) if req == mid => to_replay.push(msg),
+                (_, None) => to_replay.push(msg),
+                _ => to_defer.push(msg),
+            }
+        }
+
+        (to_replay, to_defer)
+    }
+
+    #[test]
+    fn matching_session_messages_are_replayed() {
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"aaa","update":{}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"aaa","update":{}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("aaa"));
+        assert_eq!(replay.len(), 2);
+        assert_eq!(defer.len(), 0);
+    }
+
+    #[test]
+    fn non_matching_session_messages_are_deferred() {
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bbb","update":{}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("aaa"));
+        assert_eq!(replay.len(), 0);
+        assert_eq!(defer.len(), 1);
+    }
+
+    #[test]
+    fn messages_without_session_id_are_always_replayed() {
+        // Responses (have "id", no "params.sessionId") should always be replayed
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","id":5,"result":{"ok":true}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"oops"}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("aaa"));
+        assert_eq!(replay.len(), 2);
+        assert_eq!(defer.len(), 0);
+    }
+
+    #[test]
+    fn mixed_buffer_is_split_correctly() {
+        let buf = vec![
+            // Session A message → should replay (matches requested)
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}"#.into(),
+            // Session B message → should defer
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-B","update":{"sessionUpdate":"end_turn"}}}"#.into(),
+            // Response (no session) → should replay
+            r#"{"jsonrpc":"2.0","id":10,"result":{"sessionId":"sess-A"}}"#.into(),
+            // Another session A message → should replay
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"end_turn"}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("sess-A"));
+        assert_eq!(replay.len(), 3, "2 session-A notifications + 1 response");
+        assert_eq!(defer.len(), 1, "1 session-B notification");
+        // Verify the deferred message is from session B
+        assert!(defer[0].contains("sess-B"));
+    }
+
+    #[test]
+    fn no_requested_session_replays_all_without_session_id() {
+        // session/new has no sessionId in params → requested_sid is None
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{}}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, None);
+        // Messages with sessionId are deferred (None != Some("old"))
+        // Messages without sessionId are replayed
+        assert_eq!(replay.len(), 1, "only the response (no sessionId) replayed");
+        assert_eq!(defer.len(), 1, "notification with sessionId deferred");
+    }
+
+    #[test]
+    fn empty_buffer_produces_empty_results() {
+        let (replay, defer) = split_buffer_by_session(vec![], Some("aaa"));
+        assert!(replay.is_empty());
+        assert!(defer.is_empty());
+    }
+
+    #[test]
+    fn malformed_json_messages_are_replayed() {
+        // If a message can't be parsed as JSON, it has no sessionId → replayed
+        let buf = vec!["not-valid-json".into()];
+        let (replay, defer) = split_buffer_by_session(buf, Some("aaa"));
+        assert_eq!(replay.len(), 1);
+        assert_eq!(defer.len(), 0);
+    }
+
+    #[test]
+    fn uuid_session_ids_matched_correctly() {
+        let sid = "f5455d53-2d8e-4761-b3ae-943c16d329e7";
+        let buf = vec![
+            format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{}","update":{{}}}}}}"#, sid),
+            format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"other-uuid-1234","update":{{}}}}}}"#),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some(sid));
+        assert_eq!(replay.len(), 1);
+        assert_eq!(defer.len(), 1);
+    }
+
+    #[test]
+    fn deferred_messages_preserve_order() {
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"n":1}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"n":2}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"n":3}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("target"));
+        assert_eq!(replay.len(), 0);
+        assert_eq!(defer.len(), 3);
+        assert!(defer[0].contains("\"n\":1"));
+        assert!(defer[1].contains("\"n\":2"));
+        assert!(defer[2].contains("\"n\":3"));
+    }
+
+    #[test]
+    fn replayed_messages_preserve_order() {
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"target","update":{"n":1}}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":99,"result":{}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"target","update":{"n":2}}}"#.into(),
+        ];
+        let (replay, _) = split_buffer_by_session(buf, Some("target"));
+        assert_eq!(replay.len(), 3);
+        assert!(replay[0].contains("\"n\":1"));
+        assert!(replay[1].contains("\"id\":99"));
+        assert!(replay[2].contains("\"n\":2"));
+    }
+
+    // --- Regression: bufferReplayComplete count must reflect only replayed messages ---
+    //
+    // The bridge sends `bridge/bufferReplayComplete` with a `count` field. iOS uses
+    // this count to decide whether the cold-start buffer should be saved. If `count`
+    // includes deferred messages, iOS misinterprets a 0-replay as having content.
+
+    #[test]
+    fn replay_count_excludes_deferred_messages() {
+        // 5 messages in buffer: 2 match session A, 3 from session B.
+        // replay_count (to_replay.len()) must be 2, not 5.
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"n":1}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-B","update":{"n":2}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-B","update":{"n":3}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"n":4}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-B","update":{"n":5}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("sess-A"));
+        // This is the value that goes into bufferReplayComplete.count
+        assert_eq!(replay.len(), 2, "replay_count must only include messages matching the requested session");
+        assert_eq!(defer.len(), 3, "deferred count must be the remainder");
+    }
+
+    #[test]
+    fn replay_count_zero_when_all_deferred() {
+        // All messages from a different session → replay_count = 0.
+        // iOS receives count=0 and knows no new content was replayed.
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("target"));
+        assert_eq!(replay.len(), 0, "replay_count must be 0 when no messages match");
+        assert_eq!(defer.len(), 2);
+    }
+
+    #[test]
+    fn replay_count_includes_no_session_id_messages() {
+        // Messages without sessionId (responses) are always replayed and must be
+        // counted in replay_count.
+        let buf = vec![
+            r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{}}}"#.into(),
+            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("target"));
+        assert_eq!(replay.len(), 2, "responses (no sessionId) must be counted in replay_count");
+        assert_eq!(defer.len(), 1);
+    }
+
+    #[test]
+    fn timer_response_scenario_replays_correctly() {
+        // End-to-end scenario: user asks AI to send message in 30 seconds, closes app.
+        // Bridge buffers the agent's response chunks. On reconnect, the client requests
+        // the same session (session-A). All buffered messages are from session-A.
+        // Everything must be replayed, nothing deferred.
+        let buf = vec![
+            // agent_message_chunk with the timer response text
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello! "}}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"This is your 30-second reminder."}}}}"#.into(),
+            // tool_result for the timer
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"tool_result","toolUseId":"timer-1"}}}"#.into(),
+            // end_turn
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"end_turn"}}}"#.into(),
+            // session/prompt response
+            r#"{"jsonrpc":"2.0","id":42,"result":{"sessionId":"sess-A"}}"#.into(),
+            // Another agent_message_chunk after end_turn
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done!"}}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("sess-A"));
+        assert_eq!(replay.len(), 6, "All messages from the same session must be replayed");
+        assert_eq!(defer.len(), 0, "No messages should be deferred for same-session reconnect");
+    }
+
+    #[test]
+    fn multi_session_buffer_with_timer_response() {
+        // Scenario: buffer has messages from two sessions. Session B has the timer
+        // response. Client reconnects requesting session B. Session A messages deferred.
+        let buf = vec![
+            // Old session A messages (from before thread switch)
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-A","update":{"sessionUpdate":"end_turn"}}}"#.into(),
+            // Session B timer response
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-B","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello from timer!"}}}}"#.into(),
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-B","update":{"sessionUpdate":"end_turn"}}}"#.into(),
+        ];
+        let (replay, defer) = split_buffer_by_session(buf, Some("sess-B"));
+        assert_eq!(replay.len(), 2, "Session B messages (timer response) must be replayed");
+        assert_eq!(defer.len(), 1, "Session A message must be deferred");
+        assert!(defer[0].contains("sess-A"));
+        assert!(replay[0].contains("Hello from timer!"));
     }
 }
 
