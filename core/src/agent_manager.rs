@@ -161,6 +161,10 @@ impl AgentManager {
         self.config.max_devices
     }
 
+    pub fn max_buffer_size(&self) -> usize {
+        self.config.max_buffer_size
+    }
+
     /// Set the working directory for spawned agent processes.
     pub fn with_working_dir(mut self, dir: PathBuf) -> Self {
         self.working_dir = dir;

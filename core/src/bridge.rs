@@ -1435,6 +1435,20 @@ where
             .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())))
     };
 
+    // Delivery confirmation buffer: accumulates messages sent via WebSocket since
+    // the client's last outgoing message forwarded to the agent. On disconnect,
+    // remaining entries are flushed into the per-device message buffer so they can
+    // be replayed on the next reconnect — handling the case where TCP send succeeded
+    // but the iOS app didn't process the data (e.g. app suspended in background).
+    let max_delivery_buffer = {
+        let pool_guard = pool.read().await;
+        pool_guard.max_buffer_size()
+    };
+    let delivery_buffer: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let delivery_buffer_for_task1 = Arc::clone(&delivery_buffer);
+    let delivery_buffer_for_task2 = Arc::clone(&delivery_buffer);
+
     // Task 1: WebSocket → Agent (via channel)
     // pending_first_msg holds the pre-read first message (the `initialize` request)
     // when it was not consumed by handle_initialize_intercept above.
@@ -1967,6 +1981,12 @@ where
                             }
                         }
 
+                        // Client sent a real message to the agent — it is
+                        // alive and processing. Clear the delivery buffer so
+                        // already-received messages are not replayed on the
+                        // next reconnect.
+                        delivery_buffer_for_task1.lock().await.clear();
+
                         if ws_to_agent_tx_clone.send(text).await.is_err() {
                             error!("Failed to send to agent channel");
                             break;
@@ -1993,6 +2013,7 @@ where
     let shutdown_tx_clone = shutdown_tx.clone();
     let token_for_buffer = token.clone();
     let device_id_for_buffer = device_client_id.clone();
+    let device_id_for_flush = device_client_id.clone();
     let pool_for_buffer = Arc::clone(&pool);
     let agent_name_for_push = {
         let pool = pool.read().await;
@@ -2228,6 +2249,16 @@ where
                     }
                     debug!("ws_sender.send() OK — message delivered to connected client");
 
+                    // Track sent message for delivery confirmation. If the
+                    // client disconnects without sending a new message, these
+                    // are flushed to the per-device buffer for replay.
+                    {
+                        let mut buf = delivery_buffer_for_task2.lock().await;
+                        if buf.len() < max_delivery_buffer {
+                            buf.push(line.clone());
+                        }
+                    }
+
                     // Inject available_commands_update immediately after the session
                     // response so clients that connect to agents without native support
                     // (e.g. Copilot CLI) still get the command picker populated.
@@ -2310,9 +2341,24 @@ where
     // message to be forwarded twice (duplicate responses on iOS).
     let _ = agent_to_ws.await;
 
-    // Mark agent as disconnected in pool (don't kill it)
+    // Flush unacknowledged sent messages to per-device buffer so they are
+    // replayed on the next reconnect. This covers the "zombie connection" case
+    // where ws_sender.send() succeeded (TCP accepted) but the iOS app never
+    // processed the data (e.g. suspended in background).
     {
+        let pending = delivery_buffer.lock().await;
         let mut pool = pool.write().await;
+        if !pending.is_empty() {
+            debug!(
+                "Flushing {} delivery-buffer message(s) to per-device buffer for {}",
+                pending.len(),
+                device_id_for_flush
+            );
+            for msg in pending.iter() {
+                pool.buffer_message_for_device(&token, &device_id_for_flush, msg.clone());
+            }
+        }
+        // Mark agent as disconnected in pool (don't kill it)
         pool.mark_disconnected(&token);
     }
 
